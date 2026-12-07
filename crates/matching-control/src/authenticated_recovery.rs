@@ -21,6 +21,8 @@ pub struct AuthenticatedRecovery {
     writer: FencedLogWriter,
     /// 已完成证书认证的备节点连接。
     stream: TlsReplicaStream,
+    /// 接任验证完成后，以同一写者身份重连备节点的部署回调。
+    reconnect: Option<Box<dyn FnMut(Instant) -> io::Result<TlsReplicaStream> + Send>>,
     /// 外围提供或从权威检查点读取的状态摘要。
     state_digest: [u8; 32],
     /// 外围提供或从权威检查点读取的累计事件摘要。
@@ -44,7 +46,7 @@ pub struct AuthenticatedRecovery {
 }
 
 impl AuthenticatedRecovery {
-    /// 构造尚未执行协调的恢复器；摘要和 TLS 配置由可信外围提供。
+    /// 使用可信外围给出的状态摘要、事件摘要及已认证 TLS 连接构造恢复器。
     pub fn new(
         writer: FencedLogWriter,
         stream: TlsReplicaStream,
@@ -66,6 +68,7 @@ impl AuthenticatedRecovery {
         Ok(Self {
             writer,
             stream,
+            reconnect: None,
             state_digest,
             event_hash,
             authority_digest: false,
@@ -98,6 +101,14 @@ impl AuthenticatedRecovery {
         )?;
         recovery.authority_digest = true;
         Ok(recovery)
+    }
+    /// 登记接任完成后使用的拨号回调。回调须在给定的绝对期限内完成连接及双向 TLS 握手，且对端证书与初始连接一致。
+    pub fn with_reconnect(
+        mut self,
+        connect: impl FnMut(Instant) -> io::Result<TlsReplicaStream> + Send + 'static,
+    ) -> Self {
+        self.reconnect = Some(Box::new(connect));
+        self
     }
     fn deadline(&self) -> io::Result<Instant> {
         Instant::now()
@@ -246,6 +257,16 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
             deadline,
         )?;
         self.writer.verify_bound_lease(deadline)?;
+        if let Some(connect) = self.reconnect {
+            return ReplicatedAppender::new_authenticated_reconnecting(
+                local,
+                self.stream,
+                self.writer,
+                self.max_frame,
+                self.timeout,
+                connect,
+            );
+        }
         ReplicatedAppender::new_authenticated(
             local,
             self.stream,

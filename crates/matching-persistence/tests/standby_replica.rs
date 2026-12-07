@@ -76,6 +76,34 @@ fn replica(
 }
 
 #[test]
+fn invalid_suffix_of_a_complete_frame_preserves_the_standby_wal() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let mut standby = replica(
+        syncs.clone(),
+        writes.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut foreign = record(3, 9);
+    foreign.shard_id = 7;
+    for invalid in [record(3, 10), record(3, 8), record(4, 9), foreign] {
+        let mut records: Vec<_> = (1..=8).map(|seq| record(3, seq)).collect();
+        records.push(invalid);
+        assert!(standby.append_prefix(&records, Instant::now()).is_err());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert_eq!(syncs.load(Ordering::SeqCst), 0);
+    }
+    let valid: Vec<_> = (1..=9).map(|seq| record(3, seq)).collect();
+    assert_eq!(
+        standby
+            .append_prefix(&valid, Instant::now())
+            .unwrap()
+            .through_seq,
+        8
+    );
+}
+
+#[test]
 fn durable_ack_requires_contiguous_identity_and_successful_sync() {
     let syncs = Arc::new(AtomicUsize::new(0));
     let writes = Arc::new(AtomicUsize::new(0));
@@ -553,6 +581,32 @@ fn fenced_standby_reopens_real_wal_without_reactivating_old_epoch() {
     let replica = StandbyReplica::new(batcher, 1, 2, 4, 8).unwrap();
     let store = ReplicaEpochStore::open(root.join("epoch"), 1, 2).unwrap();
     let mut standby = FencedStandbyReplica::new(replica, store).unwrap();
+    assert!(standby.reopen_same_epoch(1, 2, 5, |_| Ok(1)).is_err());
+    assert!(standby.reopen_same_epoch(1, 2, 4, |_| Ok(3)).is_err());
+    assert!(standby.active_prefix(1, 2, 4).is_err());
+    assert_eq!(
+        standby
+            .reopen_same_epoch(1, 2, 4, |records| {
+                assert_eq!(records, &[record(3, 1), record(4, 2)]);
+                Ok(1)
+            })
+            .unwrap(),
+        2
+    );
+    let mut conflicting = record(4, 2);
+    conflicting.payload.push(42);
+    assert!(
+        standby
+            .append_prefix(&[conflicting], Instant::now())
+            .is_err()
+    );
+    assert_eq!(
+        standby
+            .append_prefix(&[record(4, 2), record(4, 3)], Instant::now())
+            .unwrap()
+            .through_seq,
+        2
+    );
     standby.activate(4, |_, _, _| Ok(())).unwrap();
     {
         use std::io::Write;
@@ -664,4 +718,48 @@ fn primary_advances_commit_only_for_matching_durable_replica_ack() {
         assert_eq!(wrong.committed(), 0);
         assert!(wrong.append_at(&record(3, 2), Instant::now()).is_err());
     }
+}
+
+#[test]
+fn retransmission_checks_durable_overlap_before_appending_a_bounded_prefix() {
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut standby = replica(
+        syncs.clone(),
+        writes.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut records: Vec<_> = (1..=10).map(|seq| record(3, seq)).collect();
+    assert_eq!(
+        standby
+            .append_prefix(&records, Instant::now())
+            .unwrap()
+            .through_seq,
+        8
+    );
+    records[7].engine_time = 44;
+    assert!(standby.append_prefix(&records, Instant::now()).is_err());
+    records[7].engine_time = 0;
+    let ack = standby.append_prefix(&records, Instant::now()).unwrap();
+    assert_eq!((ack.first_seq, ack.through_seq), (1, 8));
+    assert_eq!(
+        standby
+            .append_prefix(&records[8..], Instant::now())
+            .unwrap()
+            .through_seq,
+        10
+    );
+    // 完整批次接口已把备机水位推进到 11。重发第 9、10 条时，确认仍止于第 10 条。
+    standby
+        .append_batch(&[record(3, 11)], Instant::now())
+        .unwrap();
+    assert_eq!(
+        standby
+            .append_prefix(&records[8..], Instant::now())
+            .unwrap()
+            .through_seq,
+        10
+    );
+    assert_eq!(writes.load(Ordering::Relaxed), 11);
+    assert_eq!(syncs.load(Ordering::Relaxed), 3);
 }

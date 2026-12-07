@@ -311,10 +311,26 @@ fn replicated_start_waits_for_route_and_fails_closed_when_replica_unready() {
         .state_digest(1024 * 1024)
         .unwrap();
     ready.store(false, Ordering::SeqCst);
-    assert!(matches!(
-        retry(|| handle.submit_command(cancel(2, market, 1))).recv_timeout(Duration::from_secs(2)),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-    ));
+    // 失联可能发生在入队之前或之后，两种情况都必须明确拒绝或断开，且只保留第一条 WAL。
+    let deadline = std::time::Instant::now()
+        .checked_add(Duration::from_secs(2))
+        .unwrap();
+    loop {
+        match handle.submit_command(cancel(2, market, 1)) {
+            Ok(reply) => {
+                assert!(matches!(
+                    reply.recv_timeout(Duration::from_secs(2)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ));
+                break;
+            }
+            Err(ShardError::ReplicationUnavailable | ShardError::Failed) => break,
+            Err(ShardError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::yield_now()
+            }
+            Err(error) => panic!("固定复制连接返回意外错误：{error:?}"),
+        }
+    }
     assert!(matches!(
         shard.shutdown(Duration::from_secs(2)),
         Err(ShardError::Failed)

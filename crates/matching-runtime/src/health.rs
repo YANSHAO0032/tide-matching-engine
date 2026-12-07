@@ -1,4 +1,5 @@
 //! 健康汇总：依赖报告默认失败，分片状态来自实际工作线程。
+use matching_domain::RejectReason;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// 由持有对应资源的外围组件报告的必要条件。
@@ -29,9 +30,9 @@ pub struct Health {
     control: Option<std::sync::Arc<crate::cross_control::ControlTelemetry>>,
     /// 需要同时运行的分片，不允许空集合。
     shards: Vec<crate::ShardHandle>,
-    /// 尚未报告成功的依赖默认不健康。
+    /// 已报告健康的恢复、持久化和控制依赖位，初始值为零。
     healthy: AtomicU8,
-    /// 让依赖失效与网关入队在线性化边界内互斥。
+    /// 串行化外围依赖更新与网关的最终准入检查、入队。分片复制状态由单写者独立发布。
     admission: std::sync::Mutex<()>,
     /// 当前角色是否要求每个分片持有经过校验的主节点租约。
     require_primary: bool,
@@ -183,9 +184,13 @@ impl Health {
     }
 
     /// 在依赖更新的同一边界内执行一次非阻塞入队，不允许包含网络或磁盘操作。
-    pub(crate) fn admit<T>(&self, enqueue: impl FnOnce() -> T) -> Option<T> {
-        let _guard = self.admission.lock().ok()?;
-        self.ready().then(enqueue)
+    pub(crate) fn admit<T>(&self, enqueue: impl FnOnce() -> T) -> Result<T, RejectReason> {
+        let _guard = self
+            .admission
+            .lock()
+            .map_err(|_| RejectReason::EngineBusy)?;
+        self.check_admission()?;
+        Ok(enqueue())
     }
 
     /// 所有关键工作线程仍在运行且未报告不可恢复错误。
@@ -196,7 +201,7 @@ impl Health {
         })
     }
 
-    /// 任一受监测分片仅驻留内存时报告临时性；不代表跨主机高可用。
+    /// 报告所有受监测分片共同具备的持久级别；复制阻塞由就绪状态另外报告。
     pub fn durability(&self) -> &'static str {
         if self
             .shards
@@ -204,6 +209,12 @@ impl Health {
             .any(|shard| shard.observation().wal_append.is_none())
         {
             "ephemeral"
+        } else if self
+            .shards
+            .iter()
+            .all(|shard| shard.observation().replication_lag.is_some())
+        {
+            "standby"
         } else {
             "local"
         }
@@ -211,17 +222,25 @@ impl Health {
 
     /// 依赖健康且所有分片入口仍接受请求时才允许接收新流量。
     pub fn ready(&self) -> bool {
-        !self.admission.is_poisoned()
-            && self.healthy.load(Ordering::Acquire) == 7
-            && self.shards.iter().all(|shard| {
-                let state = shard.observation();
-                state.thread_running
-                    && !state.failed
-                    && state.ingress_open
-                    && state.route_ready
-                    && !state.shard_halted
-                    && (!self.require_primary || state.primary_lease_held)
-            })
+        self.check_admission().is_ok()
+    }
+
+    /// 检查全部受监测分片。观察到复制阻塞时返回该次准入的 5004，其余未就绪条件返回 5002。
+    pub(crate) fn check_admission(&self) -> Result<(), RejectReason> {
+        let mut ready = !self.admission.is_poisoned() && self.healthy.load(Ordering::Acquire) == 7;
+        for shard in &self.shards {
+            let state = shard.observation();
+            if state.replication_blocked {
+                return Err(RejectReason::ReplicationUnavailable);
+            }
+            ready &= state.thread_running
+                && !state.failed
+                && state.ingress_open
+                && state.route_ready
+                && !state.shard_halted
+                && (!self.require_primary || state.primary_lease_held);
+        }
+        ready.then_some(()).ok_or(RejectReason::EngineBusy)
     }
 
     /// 返回当前分片队列合计与健康状态的 Prometheus 文本，不使用高基数标签。
@@ -252,6 +271,7 @@ impl Health {
         let mut batch_size = matching_persistence::BatchSizeSnapshot::default();
         let mut batch_wait = matching_persistence::LatencySnapshot::default();
         let mut durable_present = false;
+        let mut replication = std::collections::BTreeMap::<_, (bool, u64)>::new();
         let feed_snapshots: Vec<_> = self
             .feeds
             .iter()
@@ -273,6 +293,11 @@ impl Health {
         }
         for shard in &self.shards {
             let state = shard.observation();
+            if let Some(lag) = state.replication_lag {
+                let entry = replication.entry(shard.shard_id()).or_default();
+                entry.0 |= state.replication_blocked;
+                entry.1 = entry.1.max(lag);
+            }
             depth = depth.checked_add(state.queue_depth).ok_or("队列深度溢出")?;
             capacity = capacity
                 .checked_add(state.queue_capacity)
@@ -353,6 +378,27 @@ impl Health {
             u8::from(self.ready())
         );
         use std::fmt::Write as _;
+        if !replication.is_empty() {
+            output.push_str("# TYPE engine_replication_blocked gauge\n");
+            for (shard, (blocked, _)) in &replication {
+                writeln!(
+                    &mut output,
+                    "engine_replication_blocked{{shard_id=\"{}\"}} {}",
+                    shard.0,
+                    u8::from(*blocked)
+                )
+                .map_err(|_| "指标格式化失败")?;
+            }
+            output.push_str("# TYPE engine_replication_lag gauge\n");
+            for (shard, (_, lag)) in replication {
+                writeln!(
+                    &mut output,
+                    "engine_replication_lag{{shard_id=\"{}\"}} {lag}",
+                    shard.0
+                )
+                .map_err(|_| "指标格式化失败")?;
+            }
+        }
         if let Some((stalls, _)) = control {
             writeln!(
                 &mut output,
@@ -750,10 +796,10 @@ mod tests {
         });
         assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
         resume_tx.send(()).unwrap();
-        assert_eq!(admission.join().unwrap(), Some(7));
+        assert_eq!(admission.join().unwrap(), Ok(7));
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         failure.join().unwrap();
-        assert_eq!(health.admit(|| 8), None);
+        assert_eq!(health.admit(|| 8), Err(RejectReason::EngineBusy));
         shard.shutdown(Duration::from_secs(1)).unwrap();
     }
 
@@ -782,7 +828,7 @@ mod tests {
                 .is_err()
         );
         assert!(!health.ready());
-        assert_eq!(health.admit(|| 1), None);
+        assert_eq!(health.admit(|| 1), Err(RejectReason::EngineBusy));
         shard.shutdown(Duration::from_secs(1)).unwrap();
     }
 }

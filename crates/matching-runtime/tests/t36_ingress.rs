@@ -76,7 +76,7 @@ fn simultaneous_authenticated_place_amend_and_replace_return_4006_without_wal() 
         (5, 9, 2001),
         (1, 8, 1007),
     ];
-    tcp::assert_rejected(&dir.0, market, &shards, &cases);
+    tcp::assert_rejected(&dir.0, market, &shards, &cases, || {});
     let limit = Duration::from_secs(10);
     assert!(
         shards[0]

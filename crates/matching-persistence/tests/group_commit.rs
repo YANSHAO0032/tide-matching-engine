@@ -14,10 +14,17 @@ struct Appender {
     syncs: usize,
     /// 是否注入同步故障。
     fail_sync: bool,
+    /// 使用有界的同纪元重连路径。
+    retryable: bool,
+    /// 请求在下一条记录前轮转。
+    rotate: bool,
 }
 impl DurableAppender for Appender {
     fn would_rotate(&self, _: &WalRecord) -> io::Result<bool> {
-        Ok(false)
+        Ok(self.rotate)
+    }
+    fn supports_replication_retry(&self) -> bool {
+        self.retryable
     }
     fn append(&mut self, _: &WalRecord) -> io::Result<()> {
         self.writes += 1;
@@ -52,6 +59,79 @@ fn record(seq: u64) -> WalRecord {
         engine_time: 0,
         command_id: u128::from(seq),
         payload: vec![1],
+    }
+}
+
+/// 参考模型逐条标记已经持久确认的记录，枚举八条命令之间所有可能的分段确认位置。
+#[test]
+fn retry_watermark_agrees_with_record_bitmap_for_every_batch_partition() {
+    use matching_persistence::ReplicaDurableAck;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct Replica {
+        /// 独立测试驱动下一次重试能够读取的备机回执。
+        ack: Cell<Option<ReplicaDurableAck>>,
+        /// 本地追加和同步计数，用于确认重试没有重写 WAL。
+        local: Appender,
+    }
+    impl DurableAppender for Replica {
+        fn would_rotate(&self, record: &WalRecord) -> io::Result<bool> {
+            self.local.would_rotate(record)
+        }
+        fn append(&mut self, record: &WalRecord) -> io::Result<()> {
+            self.local.append(record)
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.local.sync()
+        }
+        fn retry_replication(&mut self) -> io::Result<Option<ReplicaDurableAck>> {
+            Ok(self.ack.take())
+        }
+    }
+    for cuts in 0..128_u8 {
+        let mode = DurabilityMode::GroupCommit {
+            max_batch: 8,
+            max_delay_micros: 1000,
+        };
+        let mut batch = DurableBatcher::new_with_config(
+            Replica::default(),
+            config(mode, ReplicationMode::StandbyDurable),
+            1,
+        )
+        .unwrap();
+        batch.set_standby_available(true);
+        let now = Instant::now();
+        for seq in 1..=8 {
+            batch.append_at(&record(seq), now).unwrap();
+        }
+        assert_eq!((batch.local_durable(), batch.committed()), (8, 0));
+        let mut durable = [false; 8];
+        let mut first = 0;
+        for i in 0..8 {
+            if i == 7 || cuts & (1 << i) != 0 {
+                batch.appender().ack.set(Some(ReplicaDurableAck {
+                    cluster_id: 1,
+                    shard_id: 1,
+                    epoch: 1,
+                    first_seq: u64::try_from(first + 1).unwrap(),
+                    through_seq: u64::try_from(i + 1).unwrap(),
+                }));
+                durable[first..=i].fill(true);
+                first = i + 1;
+            }
+            batch.retry_replication().unwrap();
+            let prefix = durable.iter().take_while(|confirmed| **confirmed).count();
+            assert_eq!(
+                batch.committed(),
+                u64::try_from(prefix).unwrap(),
+                "分段位图 {cuts}，步 {i}"
+            );
+        }
+        assert_eq!(
+            (batch.appender().local.writes, batch.appender().local.syncs),
+            (8, 1)
+        );
     }
 }
 
@@ -532,4 +612,44 @@ fn startup_fails_before_wal_write_if_second_manifest_slot_fails() {
     assert!(RegisteredAppender::new(SegmentWriter::new(&dir, 1024).unwrap(), manager).is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn early_flush_does_not_admit_a_second_local_batch_while_replication_is_blocked() {
+    let start = Instant::now();
+    for rotate in [false, true] {
+        let local = Appender {
+            retryable: true,
+            rotate,
+            ..Appender::default()
+        };
+        let config = config(
+            DurabilityMode::GroupCommit {
+                max_batch: 8,
+                max_delay_micros: 100,
+            },
+            ReplicationMode::StandbyDurable,
+        );
+        let mut batch = DurableBatcher::new_with_config(local, config, 1).unwrap();
+        batch.set_standby_available(true);
+        batch.append_at(&record(1), start).unwrap();
+        let now = if rotate {
+            start
+        } else {
+            start + Duration::from_micros(101)
+        };
+        assert_eq!(
+            batch.append_at(&record(2), now).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(batch.ack_standby_epoch(1, 1, 1).is_err());
+        assert_eq!(
+            (
+                batch.appender().writes,
+                batch.local_durable(),
+                batch.committed()
+            ),
+            (1, 1, 0)
+        );
+    }
 }

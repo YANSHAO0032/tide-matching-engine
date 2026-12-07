@@ -1,4 +1,4 @@
-//! 使用并发的认证 TCP 连接提交被栅栏拦截或尚未开放的请求。
+//! 经并发的认证 TCP 连接验证复制阻塞、控制栅栏及业务准入的拒绝码。
 use matching_domain::{CommandId, MarketId, OriginSessionId, StpKey, UserId};
 use matching_protocol::{BucketConfig, Frame, GatewayRateLimiters};
 use matching_runtime::*;
@@ -18,12 +18,14 @@ impl GatewayAuthenticator for Auth {
     }
 }
 
-/// 每行给出帧类型、认证用户与预期的稳定原因；任何命令身份分配或风险授权都令测试失败。
+/// 每项用例依次给出帧类型、认证用户和预期拒绝码。分配命令身份或申请风险授权会使测试失败。
+/// 客户端核对请求身份和拒绝码后调用 `on_reply`，用于衔接必须等到该回复才能执行的测试动作。
 pub fn assert_rejected(
     dir: &Path,
     market: MarketId,
     shards: &[ShardHandle],
     cases: &[(u16, u64, u16)],
+    on_reply: impl Fn() + Sync,
 ) {
     let health = Health::new(shards.to_vec()).unwrap();
     for dep in [
@@ -82,6 +84,7 @@ pub fn assert_rejected(
                 .serve(&mut socket)
                 .unwrap();
             });
+            let on_reply = &on_reply;
             scope.spawn(move || {
                 let bytes = if kind == 1 {
                     matching_protocol::encode_place_request(
@@ -127,6 +130,7 @@ pub fn assert_rejected(
                     matching_protocol::decode_rejection(&reply, 1024).unwrap(),
                     (request_id, matching_protocol::ReasonCode::new(expected))
                 );
+                on_reply();
             });
         }
     });

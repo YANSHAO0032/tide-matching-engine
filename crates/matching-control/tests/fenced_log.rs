@@ -105,6 +105,7 @@ fn digest_checkpoint_is_bound_to_live_writer_and_exact_committed_head() {
         payload: vec![7],
     };
     first.append(&record(first.epoch(), 1)).unwrap();
+    first.prepare(&record(first.epoch(), 2)).unwrap();
     let expected = first
         .checkpoint_digest(1, [1; 32], [2; 32], deadline())
         .unwrap();
@@ -115,6 +116,18 @@ fn digest_checkpoint_is_bound_to_live_writer_and_exact_committed_head() {
         expected
     );
     assert_eq!(log.read_digest_checkpoint(1).unwrap(), Some(expected));
+    assert_eq!(first.load_current_digest(deadline()).unwrap(), expected);
+    assert_eq!(
+        first.load_latest_digest(deadline()).unwrap(),
+        Some(expected)
+    );
+    assert!(
+        first
+            .checkpoint_digest(2, [3; 32], [4; 32], deadline())
+            .is_err()
+    );
+    assert!(first.is_locally_invalidated());
+    assert_eq!(log.read_digest_checkpoint(2).unwrap(), None);
     first.revoke().unwrap();
     assert!(
         first

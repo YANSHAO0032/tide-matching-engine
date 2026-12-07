@@ -2,6 +2,9 @@
 mod cross_fence;
 mod market_transfer;
 mod migration_worker;
+mod replication;
+use matching_persistence::DurableAppender;
+use replication::{PendingFormalBatch, PlannedReply};
 mod snapshot;
 mod snapshot_writer;
 use migration_worker::{MigrationInstall, SnapshotReply};
@@ -10,7 +13,11 @@ use crate::client_order_id::ClientOrderIds;
 use crate::idempotency::{DedupWindow, IdempotencyConfig};
 use crate::place_candidate::{PlacePlanningContext, place_candidate};
 use crate::place_config::PlaceSupportConfig;
-use crate::queue::{IngressClass, IngressLimits, Producer, PushError, bounded_queue_with_limits};
+#[cfg(test)]
+use crate::queue::bounded_queue_with_limits;
+use crate::queue::{
+    IngressClass, IngressLimits, Producer, PushError, bounded_queue_with_read_lane,
+};
 use crate::route_table::{RouteState, RouteTable};
 use crate::sequencer::Sequencer;
 use crate::user_control::UserControlEpochs;
@@ -115,7 +122,7 @@ pub struct MarketDataOpenDetail {
 }
 
 /// 正式命令的进程内执行结果。
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FormalExecution {
     /// 对应的根命令身份；零事件命令也保留该身份。
     pub command_id: CommandId,
@@ -199,6 +206,8 @@ pub enum ShardError {
     Busy,
     /// 入口已关闭。
     Closed,
+    /// 备节点尚未恢复连续持久确认，暂停业务变更。
+    ReplicationUnavailable,
     /// 未能读取权威控制状态。
     ControlUnavailable,
     /// 截止时间已到。
@@ -210,10 +219,11 @@ pub enum ShardError {
 }
 
 impl ShardError {
-    /// 将入口过载映射为稳定拒绝码；其他运行故障不伪造业务原因。
+    /// 将入口繁忙和复制受阻分别映射为稳定的准入拒绝原因。
     pub fn ingress_reason(&self) -> Option<RejectReason> {
         match self {
             Self::Busy => Some(RejectReason::EngineBusy),
+            Self::ReplicationUnavailable => Some(RejectReason::ReplicationUnavailable),
             Self::Closed
             | Self::Timeout
             | Self::Failed
@@ -469,7 +479,7 @@ enum Message {
         /// 返回请求身份与已完成变更序号水位的一次性回复端。
         SyncSender<(u128, u64)>,
     ),
-    /// 在队列顺序点复制分片状态，不分配业务序号。
+    /// 捕获已应用的分片状态。复制受阻时普通快照仍可读取；迁移快照须等待其停写顺序点。
     Snapshot(
         /// 调用方提供的屏障请求身份。
         u128,
@@ -496,6 +506,21 @@ enum Message {
         /// 工作线程到达终止屏障后发送确认的一次性回复端。
         SyncSender<()>,
     ),
+}
+
+impl Message {
+    /// 这些操作只观察或登记已应用前缀，能在复制受阻时越过尚未执行的变更。
+    fn reads_committed(&self) -> bool {
+        matches!(
+            self,
+            Self::Order(..)
+                | Self::Reservation(..)
+                | Self::BookCounts(_)
+                | Self::PriorityCounts(..)
+                | Self::Snapshot(_, SnapshotReply::Ordinary(_))
+                | Self::SnapshotCommitted(..)
+        )
+    }
 }
 
 /// 分片入口容量和空闲等待配置。
@@ -533,9 +558,11 @@ pub struct Shard {
     route_gated_at_start: bool,
     /// 启动配置中的分片主节点纪元，协调控制在执行前另行核对实际写权。
     primary_epoch: u64,
+    /// 当前分片是否要求备节点持久提交。
+    replicated: bool,
     /// 工作线程最近确认的路由准入状态。
     route_ready: Arc<AtomicBool>,
-    /// 正式业务入口是否在回复前完成本地持久提交。
+    /// 此分片是否对正式命令提供持久执行。复制模式还要求备机确认连续前缀。
     durable_formal: bool,
     /// 已绑定到本分片的控制权威，不随市场迁移。
     control_admission: Option<crate::place_config::AdmissionBinding>,
@@ -710,6 +737,7 @@ impl Shard {
                 trusted.user_capacity,
                 None,
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher,
                     _wal_lease: Some(wal_lease),
                     batcher,
@@ -728,7 +756,8 @@ impl Shard {
     /// 从空状态启动要求备节点持久确认的正式命令分片。
     ///
     /// 工厂由可信外围提供，必须保留传入的本地 WAL 写入器，并实现认证复制与写权事务。
-    /// 此入口仅处理空状态启动，不提供接任恢复；分片在路由协调前保持暂停。
+    /// 此入口从空状态启动，由路由协调器开放准入。失联后，可重连写入器继续提交同纪元的本地尾部；
+    /// 固定连接写入器停止分片，已存在的持久状态由恢复入口接任。
     pub fn start_replicated_group_place_support<P, A, F>(
         (shard, cluster): (ShardId, ClusterId),
         routes: RouteTable,
@@ -816,6 +845,7 @@ impl Shard {
                 user_capacity,
                 Some(place),
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher,
                     _wal_lease: Some(wal_lease),
                     batcher: batcher.into_boxed(),
@@ -946,6 +976,7 @@ impl Shard {
                 trusted.user_capacity,
                 None,
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher: None,
                     _wal_lease: Some(wal_lease),
                     batcher,
@@ -1033,6 +1064,7 @@ impl Shard {
     /// 创建可并发克隆的外部生产者句柄。
     pub fn handle(&self) -> ShardHandle {
         ShardHandle {
+            replicated: self.replicated,
             primary_epoch: self.primary_epoch,
             route_gated_at_start: self.route_gated_at_start,
             route_ready: Arc::clone(&self.route_ready),
@@ -1063,11 +1095,17 @@ impl Shard {
     }
 
     fn push(&self, message: Message, class: IngressClass) -> Result<(), ShardError> {
+        if class == IngressClass::Mutation
+            && self.metrics.replication_blocked.load(Ordering::Acquire)
+        {
+            return Err(ShardError::ReplicationUnavailable);
+        }
         if self.failed.load(Ordering::Acquire) {
             return Err(ShardError::Failed);
         }
+        let readable = self.replicated && message.reads_committed();
         self.producer
-            .try_push_classified(message, class)
+            .push_to_lane(message, class, readable)
             .map_err(|error| match error {
                 PushError::Full(_) => ShardError::Busy,
                 PushError::Closed(_) if self.failed.load(Ordering::Acquire) => ShardError::Failed,
@@ -1182,6 +1220,8 @@ struct LocalDurableCommit {
     epoch: u64,
     /// 可选批量大小和最长等待微秒数；适用于批量持久提交模式。
     group: Option<(usize, u64)>,
+    /// 已本地同步、等待备机确认的批次。保留批末候选和未交付的回复，在安装完前缀前暂停路由切换。
+    pending_replication: Option<PendingFormalBatch>,
     /// 批处理器关闭后才释放 WAL 排他锁；内存模拟器不使用文件锁。
     _wal_lease: Option<std::fs::File>,
 }
@@ -1274,6 +1314,7 @@ impl Shard {
                 user_capacity,
                 None,
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher: None,
                     _wal_lease: Some(wal_lease),
                     batcher,
@@ -1355,6 +1396,7 @@ impl Shard {
                 user_capacity,
                 Some(place),
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher: None,
                     _wal_lease: Some(wal_lease),
                     batcher,
@@ -1428,6 +1470,7 @@ impl Shard {
                 user_capacity,
                 Some(place),
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher: None,
                     _wal_lease: Some(wal_lease),
                     batcher,
@@ -1490,6 +1533,7 @@ impl Shard {
                 user_capacity,
                 None,
                 Some(LocalDurableCommit {
+                    pending_replication: None,
                     event_hasher: None,
                     _wal_lease: Some(wal_lease),
                     batcher,
@@ -1813,12 +1857,18 @@ impl Shard {
                     .ok_or(ShardError::InvalidConfig)?
             }
         };
-        let (producer, mut consumer) = bounded_queue_with_limits(IngressLimits {
-            capacity: config.capacity,
-            mutation_reserved_slots: config.mutation_reserved_slots,
-            max_query_inflight: config.max_query_inflight,
-            max_control_inflight: config.max_control_inflight,
-        })
+        let replicated = durable
+            .as_ref()
+            .is_some_and(|gate| gate.batcher.appender().replication_ready().is_some());
+        let (producer, mut consumer) = bounded_queue_with_read_lane(
+            IngressLimits {
+                capacity: config.capacity,
+                mutation_reserved_slots: config.mutation_reserved_slots,
+                max_query_inflight: config.max_query_inflight,
+                max_control_inflight: config.max_control_inflight,
+            },
+            replicated,
+        )
         .map_err(|_| ShardError::InvalidConfig)?;
         let mut worker_routes = Arc::new(routes);
         let route_snapshot = Arc::new(RwLock::new(Arc::clone(&worker_routes)));
@@ -1878,15 +1928,102 @@ impl Shard {
                 let mut seq = initial_sequence;
                 let clock = LogicalClock::new(now);
                 let mut waiter = Waiter::new(config.wait_strategy);
-                let mut deferred = None;
+                let mut deferred: Option<Message> = None;
+                let mut next_retry = Instant::now();
                 let mut route_paused = start_route_paused;
                 let mut migrating = worker_routes.migration_participant(shard);
                 loop {
-                    let Some(msg) = deferred.take().or_else(|| consumer.pop()) else {
+                    let mut blocked = false;
+                    if replicated {
+                        let gate = durable.as_mut().expect("已配置复制写入器");
+                        blocked = replication::observe(
+                            gate,
+                            &worker_metrics,
+                            &worker_diagnostics,
+                            cluster,
+                            shard,
+                        );
+                        if blocked && worker_drop.load(Ordering::Acquire) {
+                            // 已无所有者等待排空。未确认命令由持久接任流程裁决，断开仍在等待的回复端。
+                            while consumer.pop().is_some() {}
+                            break;
+                        }
+                        if blocked && !gate.batcher.appender().supports_replication_retry() {
+                            // 固定连接无法在原写者上续办；停止线程并断开已入队回复，交给持久恢复。
+                            wal_or_halt(
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotConnected,
+                                    "复制连接不支持同纪元重连",
+                                )),
+                                DiagnosticKind::WalSync,
+                                None,
+                                Some(gate.batcher.committed()),
+                            );
+                        }
+                        if blocked && Instant::now() >= next_retry {
+                            wal_or_halt(
+                                gate.batcher.retry_replication(),
+                                DiagnosticKind::WalSync,
+                                None,
+                                Some(gate.batcher.committed()),
+                            );
+                            if let Some(batch) = gate.pending_replication.take() {
+                                batch.release_committed(
+                                    gate,
+                                    FormalGroupContext {
+                                        epochs: &mut user_epochs,
+                                        dedup: dedup.as_mut().expect("复制模式需要幂等窗口"),
+                                        seq: &mut seq,
+                                        markets: &mut markets,
+                                        managed_markets: &mut managed_markets,
+                                        registry: &mut registry,
+                                        place: &mut place_state,
+                                        routes: &worker_routes,
+                                        shard,
+                                        cluster,
+                                        now: clock.now(),
+                                        diagnostics: Some(&worker_diagnostics),
+                                        metrics: Some(&worker_metrics),
+                                    },
+                                );
+                            }
+                            next_retry = Instant::now()
+                                .checked_add(replication::POLL_INTERVAL)
+                                .expect("复制重试时限越界");
+                            blocked = replication::observe(
+                                gate,
+                                &worker_metrics,
+                                &worker_diagnostics,
+                                cluster,
+                                shard,
+                            );
+                        }
+                    }
+                    let next = if blocked {
+                        let drained = durable
+                            .as_ref()
+                            .is_some_and(|gate| gate.pending_replication.is_none());
+                        if deferred.as_ref().is_some_and(|msg| {
+                            msg.reads_committed()
+                                || (drained
+                                    && !matches!(msg, Message::Formal(..) | Message::Mutation(..)))
+                        }) {
+                            deferred.take()
+                        } else {
+                            consumer.pop_from_lanes(Some(drained && deferred.is_none()))
+                        }
+                    } else {
+                        deferred.take().or_else(|| consumer.pop())
+                    };
+                    let Some(msg) = next else {
                         if worker_drop.load(Ordering::Acquire) && consumer.is_closed_and_empty() {
                             break;
                         }
-                        waiter.idle();
+                        if replicated {
+                            thread::park_timeout(replication::POLL_INTERVAL);
+                        } else {
+                            waiter.idle();
+                        }
                         continue;
                     };
                     waiter.reset();
@@ -1983,6 +2120,7 @@ impl Shard {
                                         shard,
                                         cluster,
                                         now: clock.now(),
+                                        diagnostics: Some(&worker_diagnostics),
                                         metrics: Some(&worker_metrics),
                                     },
                                 );
@@ -2404,6 +2542,7 @@ impl Shard {
         let thread = join.thread().clone();
         Ok(Self {
             primary_epoch,
+            replicated,
             route_gated_at_start: start_route_paused,
             route_ready,
             durable_formal,
@@ -2686,7 +2825,7 @@ struct FormalGroupContext<'a> {
     seq: &'a mut Sequencer,
     /// 真实订单簿集合。
     markets: &'a mut BTreeMap<MarketId, ProductionOrderBook>,
-    /// 真实市场管理候选状态。
+    /// 分片已安装的市场管理状态。
     managed_markets: &'a mut BTreeMap<MarketId, matching_domain::ManagedMarket>,
     /// 真实预留登记表。
     registry: &'a mut Option<ReservationRegistry>,
@@ -2700,6 +2839,8 @@ struct FormalGroupContext<'a> {
     cluster: ClusterId,
     /// 固定业务时间。
     now: LogicalTime,
+    /// 复制暂停时写入分片告警，测试候选可不提供。
+    diagnostics: Option<&'a DiagnosticBuffer>,
     /// 实际提交后记录的计数；测试候选可不提供。
     metrics: Option<&'a ExecutionMetrics>,
 }
@@ -3070,7 +3211,7 @@ impl FormalBatchCandidate {
         )
     }
 }
-/// 在完整候选状态中执行有界批次，持久提交后一次安装并顺序回复。
+/// 在独立候选中执行一个有界批次。按连续提交水位安装状态，依原序回复已确认的请求。
 fn execute_formal_group(
     first: (
         CommandEnvelope,
@@ -3082,7 +3223,9 @@ fn execute_formal_group(
     context: FormalGroupContext<'_>,
 ) -> Option<Message> {
     let (limit, delay) = gate.group.unwrap_or((1, 1));
-    let deadline = Instant::now()
+    let batch_started = Instant::now();
+    let replicated = gate.batcher.appender().replication_ready().is_some();
+    let deadline = batch_started
         .checked_add(Duration::from_micros(delay))
         .expect("批量时限越界");
     let mut candidate =
@@ -3096,14 +3239,51 @@ fn execute_formal_group(
     loop {
         if let Some((command, admitted, reply)) = pending.take() {
             if consumer.routes_fenced() {
-                replies.push((reply, Err(FormalError::Rejected(RejectReason::EngineBusy))));
+                replies.push(PlannedReply {
+                    reply,
+                    result: Err(FormalError::Rejected(RejectReason::EngineBusy)),
+                    after: candidate.fence.seq.last_applied(),
+                    command: None,
+                });
                 break;
             }
+            let record = matching_domain::encode_wal_command(&command)
+                .ok()
+                .map(|payload| matching_persistence::WalRecord {
+                    cluster_id: context.cluster.0,
+                    shard_id: context.shard.0,
+                    flags: 0,
+                    epoch: gate.epoch,
+                    // 此处仅预检帧容量，实际序号在候选执行后填写。
+                    shard_seq: 1,
+                    engine_time: context.now.get(),
+                    command_id: command.command_id.0,
+                    payload,
+                });
+            if replicated
+                && !replies.is_empty()
+                && let Some(record) = &record
+                && gate
+                    .batcher
+                    .would_flush_before(record)
+                    .unwrap_or_else(|error| {
+                        std::panic::panic_any(WalFault {
+                            kind: DiagnosticKind::WalAppend,
+                            command_id: Some(command.command_id),
+                            shard_seq: None,
+                            io_kind: error.kind(),
+                        })
+                    })
+            {
+                deferred = Some(Message::Formal(command, admitted, reply));
+                break;
+            }
+            let replay = replicated.then(|| command.clone());
             let result = candidate
                 .check_live_admission(&command, admitted)
-                .and_then(|()| match matching_domain::encode_wal_command(&command) {
-                    Err(_) => candidate.reject_uncodable(&command, context.routes),
-                    Ok(payload) => {
+                .and_then(|()| match record {
+                    None => candidate.reject_uncodable(&command, context.routes),
+                    Some(mut record) => {
                         let command_id = command.command_id;
                         let match_started =
                             matches!(&command.payload, Command::PlaceLimit(_)).then(Instant::now);
@@ -3120,18 +3300,9 @@ fn execute_formal_group(
                         if let Ok(result) = &planned
                             && !result.deduplicated
                         {
-                            let record = matching_persistence::WalRecord {
-                                cluster_id: context.cluster.0,
-                                shard_id: context.shard.0,
-                                flags: 0,
-                                epoch: gate.epoch,
-                                shard_seq: result.seq,
-                                engine_time: context.now.get(),
-                                command_id: command_id.0,
-                                payload,
-                            };
+                            record.shard_seq = result.seq;
                             wal_or_halt(
-                                gate.batcher.append_at(&record, Instant::now()),
+                                gate.batcher.append_at(&record, batch_started),
                                 DiagnosticKind::WalAppend,
                                 Some(command_id),
                                 Some(result.seq),
@@ -3140,9 +3311,21 @@ fn execute_formal_group(
                         planned
                     }
                 });
-            replies.push((reply, result));
+            let command = if result.as_ref().is_ok_and(|r| !r.deduplicated) {
+                replay
+            } else {
+                None
+            };
+            replies.push(PlannedReply {
+                reply,
+                result,
+                command,
+                after: candidate.fence.seq.last_applied(),
+            });
         }
-        if group_should_flush(replies.len(), limit, Instant::now(), deadline, false) {
+        if gate.batcher.appender().replication_ready() == Some(false)
+            || group_should_flush(replies.len(), limit, Instant::now(), deadline, false)
+        {
             break;
         }
         match consumer.pop() {
@@ -3164,7 +3347,12 @@ fn execute_formal_group(
                 ) {
                     break;
                 }
-                std::thread::park_timeout(deadline.duration_since(now));
+                let wait = deadline.duration_since(now);
+                std::thread::park_timeout(if replicated {
+                    wait.min(replication::POLL_INTERVAL)
+                } else {
+                    wait
+                });
             }
         }
     }
@@ -3175,66 +3363,23 @@ fn execute_formal_group(
         Some(candidate.fence.seq.last_applied()),
     );
     assert_eq!(
-        gate.batcher.committed(),
+        gate.batcher.local_durable(),
         candidate.fence.seq.last_applied(),
-        "批量提交水位不连续"
+        "候选状态与本地 WAL 不一致"
     );
-    if candidate.fence.seq.last_applied() > context.seq.last_applied()
-        && let Some(event_hasher) = gate.event_hasher.as_mut()
+    if replicated
+        && (gate.batcher.local_durable() != gate.batcher.committed()
+            || gate.batcher.appender().replication_ready() != Some(true))
+        && let (Some(metrics), Some(diagnostics)) = (context.metrics, context.diagnostics)
     {
-        for (_, result) in &replies {
-            if let Ok(execution) = result
-                && !execution.deduplicated
-            {
-                for event in &execution.events {
-                    wal_or_halt(
-                        event_hasher
-                            .update(event)
-                            .map_err(|_| std::io::Error::other("事件摘要编码失败")),
-                        DiagnosticKind::WalSync,
-                        Some(execution.command_id),
-                        Some(execution.seq),
-                    );
-                }
-            }
-        }
-        let image = candidate
-            .digest_image(&context)
-            .expect("摘要候选状态分配失败");
-        let state = image
-            .state_digest(256 * 1024 * 1024)
-            .expect("状态摘要编码失败");
-        let events = event_hasher.clone().finish();
-        wal_or_halt(
-            gate.batcher
-                .checkpoint_digest(candidate.fence.seq.last_applied(), state, events),
-            DiagnosticKind::WalSync,
-            None,
-            Some(candidate.fence.seq.last_applied()),
-        );
+        // 在摘要登记和首条可见回复之前关闭变更入口。恢复只由工作线程安装完前缀后发布。
+        replication::block(gate, metrics, diagnostics, context.cluster, context.shard);
     }
-    *context.epochs = candidate.fence.epochs;
-    *context.dedup = candidate.fence.dedup;
-    *context.seq = candidate.fence.seq;
-    *context.markets = candidate.markets;
-    *context.managed_markets = candidate.managed_markets;
-    *context.registry = candidate.registry;
-    *context.place = candidate.place;
-    if let Some(metrics) = context.metrics {
-        metrics.shard_halted.store(
-            context
-                .place
-                .as_ref()
-                .is_some_and(|state| state.shard_kill_active),
-            Ordering::Release,
-        );
-    }
-    for (reply, result) in replies {
-        if let Some(metrics) = context.metrics {
-            metrics.observe_formal(&result);
-        }
-        let _ = reply.send(result);
-    }
+    let batch = PendingFormalBatch {
+        complete: candidate,
+        replies,
+    };
+    batch.release_committed(gate, context);
     deferred
 }
 
@@ -5167,6 +5312,8 @@ fn event_count_fits(count: u64, capacity: u64) -> bool {
 /// 分片故障的稳定类别，不包含凭据或原始命令。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    /// 备机失联或未确认完整批次，需要暂停变更并告警。
+    ReplicationBlocked,
     /// WAL 写入器追加失败。
     WalAppend,
     /// WAL 批次同步失败。
@@ -5260,6 +5407,10 @@ impl DiagnosticBuffer {
 /// 单写者发布的非业务计数；耗尽时保留原值并显式标记。
 #[derive(Default)]
 struct ExecutionMetrics {
+    /// 复制受阻时立即关闭所有变更准入。
+    replication_blocked: AtomicBool,
+    /// 本地持久水位与主节点已核验的连续提交水位之差。
+    replication_lag: AtomicU64,
     /// 已安装的分片级熔断状态。
     shard_halted: AtomicBool,
     /// 已有最终结果的命令。
@@ -5445,6 +5596,10 @@ impl ExecutionMetrics {
 /// 分片入口和线程的瞬时观测，队列长度可能随并发操作变化。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardObservation {
+    /// 分片已因复制受阻暂停变更准入；补齐尾部后仍需等待健康检查通过。
+    pub replication_blocked: bool,
+    /// 复制模式下，本地持久水位与已提交水位之差。备机已落盘但确认仍在途时，这个差值可大于零。
+    pub replication_lag: Option<u64>,
     /// 工作线程尚未退出。
     pub thread_running: bool,
     /// 外部入口尚未关闭。
@@ -5512,9 +5667,11 @@ pub struct ShardHandle {
     route_gated_at_start: bool,
     /// 启动配置中的分片主节点纪元，协调控制在执行前另行核对实际写权。
     primary_epoch: u64,
+    /// 当前分片是否要求备节点持久提交。
+    replicated: bool,
     /// 工作线程最近确认的路由准入状态。
     route_ready: Arc<AtomicBool>,
-    /// 该入口是否提供正式命令的本地持久回复。
+    /// 此入口是否对正式命令提供持久执行。复制模式按备机确认的连续前缀回复。
     durable_formal: bool,
     /// 已绑定到本分片的控制权威，不随市场迁移。
     control_admission: Option<crate::place_config::AdmissionBinding>,
@@ -5571,7 +5728,27 @@ impl ShardHandle {
         entered: SyncSender<()>,
         release: Receiver<()>,
     ) -> Result<(), ShardError> {
-        self.push(Message::TestBlock(entered, release), IngressClass::Control)
+        let mut message = Message::TestBlock(entered, release);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(2))
+            .expect("测试时限越界");
+        loop {
+            match self
+                .producer
+                .try_push_classified(message, IngressClass::Control)
+            {
+                Ok(()) => {
+                    self.thread.unpark();
+                    return Ok(());
+                }
+                Err(PushError::Full(returned)) if Instant::now() < deadline => {
+                    message = returned;
+                    thread::yield_now();
+                }
+                Err(PushError::Full(_)) => return Err(ShardError::Busy),
+                Err(PushError::Closed(_)) => return Err(ShardError::Closed),
+            }
+        }
     }
     #[cfg(test)]
     pub(crate) fn routes_are_fenced(&self) -> bool {
@@ -5606,10 +5783,18 @@ impl ShardHandle {
         Arc::ptr_eq(&self.running, &other.running)
     }
 
+    /// 检查复制是否暂停业务准入。
+    pub fn replication_blocked(&self) -> bool {
+        self.metrics.replication_blocked.load(Ordering::Acquire)
+    }
     /// 读取分片线程和入口状态；队列观测不阻塞撮合线程。
     pub fn observation(&self) -> ShardObservation {
         let (queue_depth, queue_capacity, ingress_open) = self.producer.observation();
         ShardObservation {
+            replication_blocked: self.replication_blocked(),
+            replication_lag: self
+                .replicated
+                .then(|| self.metrics.replication_lag.load(Ordering::Acquire)),
             thread_running: self.running.load(Ordering::Acquire),
             ingress_open,
             route_ready: self.route_ready.load(Ordering::Acquire),
@@ -5764,7 +5949,7 @@ impl ShardHandle {
         self.push(Message::Order(market, id, tx), IngressClass::Query)?;
         Ok(rx)
     }
-    /// 在队列顺序点请求独立内存镜像，不分配业务序号。
+    /// 取得捕获时最后已应用状态的独立镜像。复制受阻时也可读取，快照本身不占分片序号。
     pub fn take_snapshot(
         &self,
         id: u128,
@@ -5783,11 +5968,17 @@ impl ShardHandle {
         Ok(rx)
     }
     fn push(&self, msg: Message, class: IngressClass) -> Result<(), ShardError> {
+        if class == IngressClass::Mutation
+            && self.metrics.replication_blocked.load(Ordering::Acquire)
+        {
+            return Err(ShardError::ReplicationUnavailable);
+        }
         if self.failed.load(Ordering::Acquire) {
             return Err(ShardError::Failed);
         }
+        let readable = self.replicated && msg.reads_committed();
         self.producer
-            .try_push_classified(msg, class)
+            .push_to_lane(msg, class, readable)
             .map_err(|e| match e {
                 PushError::Full(_) => ShardError::Busy,
                 PushError::Closed(_) if self.failed.load(Ordering::Acquire) => ShardError::Failed,
@@ -5817,34 +6008,28 @@ impl ShardHandle {
         epoch: u64,
         mutation: Mutation,
     ) -> Result<Receiver<Result<Execution, RejectReason>>, ShardError> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(ShardError::Failed);
-        }
         let (tx, rx) = sync_channel(1);
-        self.producer
-            .try_push_classified(
-                Message::Mutation(
-                    command_id,
-                    market,
-                    epoch,
-                    mutation,
-                    CommandReply::new(tx, Some(Arc::clone(&self.metrics))),
-                ),
-                IngressClass::Mutation,
-            )
-            .map_err(|error| match error {
-                PushError::Full(_) => ShardError::Busy,
-                PushError::Closed(_) if self.failed.load(Ordering::Acquire) => ShardError::Failed,
-                PushError::Closed(_) => ShardError::Closed,
-            })?;
-        self.thread.unpark();
+        self.push(
+            Message::Mutation(
+                command_id,
+                market,
+                epoch,
+                mutation,
+                CommandReply::new(tx, Some(Arc::clone(&self.metrics))),
+            ),
+            IngressClass::Mutation,
+        )?;
         Ok(rx)
     }
-    /// 提交正式业务命令。下单先经过控制准入，单笔撤单仍可入队；跨分片控制子命令须由协调器派发。
+    /// 下单须通过控制准入。用户控制栅栏期间仍可提交单笔撤单；复制受阻时所有新变更均被拒绝。
+    /// 跨分片控制子命令由协调器派发。
     pub fn submit_command(
         &self,
         command: CommandEnvelope,
     ) -> Result<Receiver<Result<FormalExecution, FormalError>>, ShardError> {
+        if self.replication_blocked() {
+            return Err(ShardError::ReplicationUnavailable);
+        }
         let coordinator_only = match &command.payload {
             Command::ApplyGlobalControlFenceShard(_) => true,
             Command::ApplyUserControlFenceShard(fence) => {
@@ -8193,6 +8378,7 @@ mod durability_atomicity_tests {
             allow_data_loss_on_failover: false,
         };
         let mut durable = Some(LocalDurableCommit {
+            pending_replication: None,
             event_hasher: None,
             _wal_lease: None,
             batcher: DurableBatcher::new_with_config(appender, config, 7)
@@ -8373,6 +8559,7 @@ mod group_sync_tests {
                 allow_data_loss_on_failover: false,
             };
             let mut gate = LocalDurableCommit {
+                pending_replication: None,
                 event_hasher: None,
                 _wal_lease: None,
                 batcher: DurableBatcher::new_with_config(
@@ -8504,6 +8691,7 @@ mod group_sync_tests {
             allow_data_loss_on_failover: false,
         };
         let mut gate = LocalDurableCommit {
+            pending_replication: None,
             event_hasher: None,
             _wal_lease: None,
             batcher: DurableBatcher::new_with_config(FenceAfterAppend(producer.clone()), config, 7)
@@ -8564,6 +8752,7 @@ mod group_sync_tests {
             allow_data_loss_on_failover: false,
         };
         let mut gate = LocalDurableCommit {
+            pending_replication: None,
             event_hasher: None,
             _wal_lease: None,
             batcher: DurableBatcher::new_with_config(FenceAfterAppend(producer), config, 7)
@@ -8613,6 +8802,7 @@ mod group_sync_tests {
             allow_data_loss_on_failover: false,
         };
         let mut gate = LocalDurableCommit {
+            pending_replication: None,
             event_hasher: None,
             _wal_lease: None,
             batcher: DurableBatcher::new_with_config(FenceAfterAppend(producer), config, 7)
@@ -8647,6 +8837,7 @@ mod group_sync_tests {
                 shard: ShardId(1),
                 cluster: ClusterId(1),
                 now: LogicalTime::new(0),
+                diagnostics: None,
                 metrics: None,
             },
         );
@@ -8672,6 +8863,7 @@ mod group_sync_tests {
             allow_data_loss_on_failover: false,
         };
         let mut gate = LocalDurableCommit {
+            pending_replication: None,
             event_hasher: None,
             _wal_lease: None,
             batcher: DurableBatcher::new_with_config(
@@ -8722,6 +8914,7 @@ mod group_sync_tests {
                 shard: ShardId(1),
                 cluster: ClusterId(1),
                 now: LogicalTime::new(0),
+                diagnostics: None,
                 metrics: None,
             },
         );
@@ -8753,6 +8946,7 @@ mod group_sync_tests {
             allow_data_loss_on_failover: false,
         };
         let mut gate = LocalDurableCommit {
+            pending_replication: None,
             event_hasher: None,
             _wal_lease: None,
             batcher: DurableBatcher::new_with_config(PrefixProbe(syncs.clone()), config, 7)
@@ -8805,6 +8999,7 @@ mod group_sync_tests {
                     shard: ShardId(1),
                     cluster: ClusterId(1),
                     now: LogicalTime::new(0),
+                    diagnostics: None,
                     metrics: None,
                 },
             )

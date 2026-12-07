@@ -7,6 +7,7 @@ mod fenced_log;
 mod replica_tls;
 mod replicated_appender;
 mod replication;
+mod replication_session;
 mod route;
 
 /// 使用认证复制链协调创世 WAL 重放和接任。
@@ -32,8 +33,9 @@ pub use replication::{
     ReplicaBatchSink, ReplicaIntentVerifier, ReplicaPrefixBoundary, activate_replica_writer,
     confirm_authoritative_replica, read_replica_prefix, receive_authenticated_replica_resume,
     receive_authenticated_replication_batch, receive_replica_fence, receive_replica_resume,
-    receive_replication_batch, send_replica_fence, send_replica_prefix, send_replica_resume,
-    send_replication_batch, serve_authenticated_fenced_prefix, serve_fenced_prefix,
+    receive_replication_batch, restore_authenticated_replica_session, send_replica_fence,
+    send_replica_prefix, send_replica_resume, send_replication_batch,
+    serve_authenticated_fenced_prefix, serve_authenticated_replica_request, serve_fenced_prefix,
 };
 /// etcd 中的路由快照比较写入适配器。
 pub use route::EtcdRouteAuthority;

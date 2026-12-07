@@ -1,6 +1,7 @@
 //! 有界队列、准入配额与关闭屏障的单消费者封装。
 
 use crossbeam_queue::ArrayQueue;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -21,7 +22,7 @@ pub(crate) enum IngressClass {
 /// 有界容量及外部查询、控制准入配额。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IngressLimits {
-    /// 队列固定容量。
+    /// 所有通道合计最多容纳的排队消息数。
     pub(crate) capacity: usize,
     /// 查询和控制不能占用的变更预留容量。
     pub(crate) mutation_reserved_slots: usize,
@@ -46,8 +47,21 @@ pub(crate) enum PushError<T> {
     ),
 }
 
+/// 复制分片按入队顺序登记的消息类别，用来选择下一条可执行的消息。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueEntry {
+    /// 只有复制健康时可出队。
+    Mutation,
+    /// 排在所有既有变更之后，且在途批次已应用后才能执行。
+    OrderedControl,
+    /// 复制阻塞期间允许从只读通道取出。
+    Read,
+}
+
 /// 入队、出队配额和关闭共享同一短临界区，不持有业务状态。
 struct Admission {
+    /// 两通道消息的入队顺序及阻塞期间可执行的类别。
+    order: VecDeque<QueueEntry>,
     /// 是否已关闭外部入口。
     closed: bool,
     /// 尚在队列内的查询数量。
@@ -60,8 +74,10 @@ struct Admission {
 
 /// 生产者和唯一消费者共同持有的队列元数据。
 struct Shared<T> {
-    /// 有界消息及其准入类别。
+    /// 未启用复制时承载全部消息；启用复制时承载变更和按序控制。
     queue: ArrayQueue<(IngressClass, T, Instant)>,
+    /// 复制分片可从已应用前缀处理的查询、普通快照及快照登记，与主通道共用总容量。
+    reads: Option<ArrayQueue<(IngressClass, T, Instant)>>,
     /// 入队、出队和关闭共用的元数据边界。
     admission: Mutex<Admission>,
     /// 在关闭完成后无锁识别已关闭入口。
@@ -80,6 +96,24 @@ struct Shared<T> {
 pub(crate) struct Producer<T> {
     /// 所有入口共用的有界队列及准入状态。
     shared: Arc<Shared<T>>,
+}
+impl<T> Shared<T> {
+    /// 入队和出队按相同的通道标记访问消息；非复制分片只分配主队列。
+    fn lane(&self, readable: bool) -> &ArrayQueue<(IngressClass, T, Instant)> {
+        if readable {
+            self.reads.as_ref().expect("已启用只读通道")
+        } else {
+            &self.queue
+        }
+    }
+    /// 在短准入锁内为精确长度；无锁采样允许两个通道来自不同瞬间。
+    fn depth(&self) -> usize {
+        self.queue
+            .len()
+            .checked_add(self.reads.as_ref().map_or(0, ArrayQueue::len))
+            .expect("队列长度溢出")
+            .min(self.queue.capacity())
+    }
 }
 impl<T> Clone for Producer<T> {
     fn clone(&self) -> Self {
@@ -108,17 +142,28 @@ impl<T> Producer<T> {
     /// 无锁读取队列的瞬时长度、容量和入口状态；三项不构成原子快照。
     pub(crate) fn observation(&self) -> (usize, usize, bool) {
         (
-            self.shared.queue.len(),
+            self.shared.depth(),
             self.shared.queue.capacity(),
             !self.shared.closed.load(Ordering::Acquire),
         )
     }
 
-    /// 外部消息仅尝试一次；关闭与准入在同一临界区线性化。
+    /// 测试通过主通道尝试一次入队，使用与正式入口相同的类别配额。
+    #[cfg(test)]
     pub(crate) fn try_push_classified(
         &self,
         message: T,
         class: IngressClass,
+    ) -> Result<(), PushError<T>> {
+        self.push_to_lane(message, class, false)
+    }
+
+    /// 两通道共用同一准入锁、长度限制和关闭顺序点。
+    pub(crate) fn push_to_lane(
+        &self,
+        message: T,
+        class: IngressClass,
+        readable: bool,
     ) -> Result<(), PushError<T>> {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(PushError::Closed(message));
@@ -157,20 +202,30 @@ impl<T> Producer<T> {
         if quota_full {
             return Err(PushError::Full(message));
         }
-        match self.shared.queue.push((class, message, Instant::now())) {
-            Ok(()) => {
-                match class {
-                    IngressClass::Query => state.query += 1,
-                    IngressClass::Control => state.control += 1,
-                    _ => {}
-                }
-                Ok(())
-            }
-            Err((_, message, _)) => Err(PushError::Full(message)),
+        if self.shared.depth() == self.shared.queue.capacity() {
+            return Err(PushError::Full(message));
         }
+        let lane = self.shared.lane(readable);
+        lane.push((class, message, Instant::now()))
+            .map_err(|(_, m, _)| PushError::Full(m))?;
+        if self.shared.reads.is_some() {
+            state.order.push_back(if readable {
+                QueueEntry::Read
+            } else if class == IngressClass::Mutation {
+                QueueEntry::Mutation
+            } else {
+                QueueEntry::OrderedControl
+            });
+        }
+        match class {
+            IngressClass::Query => state.query += 1,
+            IngressClass::Control => state.control += 1,
+            _ => {}
+        }
+        Ok(())
     }
 
-    /// 关闭所有外部消息入口；返回时此前成功入队的消息已经可被消费。
+    /// 关闭外部准入。此前成功入队的消息按工作线程的排空和复制规则处理。
     pub(crate) fn close_ingress(&self) {
         let mut state = self
             .shared
@@ -203,10 +258,10 @@ impl<T> Producer<T> {
     }
 
     /// 关闭后在截止时间前将内部屏障入队；超时归还消息。
-    pub(crate) fn push_internal_until(&self, mut message: T, deadline: Instant) -> Result<(), T> {
+    pub(crate) fn push_internal_until(&self, message: T, deadline: Instant) -> Result<(), T> {
         loop {
             {
-                let state = match self.shared.admission.try_lock() {
+                let mut state = match self.shared.admission.try_lock() {
                     Ok(state) => state,
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if Instant::now() >= deadline {
@@ -221,13 +276,18 @@ impl<T> Producer<T> {
                 if Instant::now() >= deadline {
                     return Err(message);
                 }
-                match self
-                    .shared
-                    .queue
-                    .push((IngressClass::Internal, message, Instant::now()))
-                {
-                    Ok(()) => return Ok(()),
-                    Err((_, returned, _)) => message = returned,
+                if self.shared.depth() < self.shared.queue.capacity() {
+                    assert!(
+                        self.shared
+                            .queue
+                            .push((IngressClass::Internal, message, Instant::now()))
+                            .is_ok(),
+                        "关闭屏障的预留容量无效"
+                    );
+                    if self.shared.reads.is_some() {
+                        state.order.push_back(QueueEntry::OrderedControl);
+                    }
+                    return Ok(());
                 }
             }
             if Instant::now() >= deadline {
@@ -260,17 +320,43 @@ impl<T> Consumer<T> {
     /// 在准入锁下共同观察关闭状态和队列空状态。
     pub(crate) fn is_closed_and_empty(&self) -> bool {
         let state = self.shared.admission.lock().expect("准入状态锁已损坏");
-        state.closed && self.shared.queue.is_empty()
+        state.closed && self.shared.depth() == 0
     }
 
     /// 按入队顺序取出消息并释放对应排队配额。
     pub(crate) fn pop(&mut self) -> Option<T> {
+        self.pop_from_lanes(None)
+    }
+
+    /// 正常时按入队顺序取消息。复制受阻时优先处理可读取已应用前缀的消息；
+    /// 在途批次和延后的消息排空后，也可取队首的按序控制消息。
+    pub(crate) fn pop_from_lanes(&mut self, drained_while_blocked: Option<bool>) -> Option<T> {
         let mut state = self
             .shared
             .admission
             .lock()
             .expect("admission mutex poisoned");
-        let (class, message, entered) = self.shared.queue.pop()?;
+        let readable = if self.shared.reads.is_none() {
+            false
+        } else {
+            let head = *state.order.front()?;
+            let index = match drained_while_blocked {
+                None => 0,
+                Some(true) if head == QueueEntry::OrderedControl => 0,
+                Some(_) => {
+                    if self.shared.lane(true).is_empty() {
+                        return None;
+                    }
+                    state
+                        .order
+                        .iter()
+                        .position(|&kind| kind == QueueEntry::Read)?
+                }
+            };
+            state.order.remove(index)? == QueueEntry::Read
+        };
+        let lane = self.shared.lane(readable);
+        let (class, message, entered) = lane.pop()?;
         match class {
             IngressClass::Query => state.query -= 1,
             IngressClass::Control => state.control -= 1,
@@ -304,8 +390,9 @@ impl<T> Consumer<T> {
 }
 
 /// 构造配额受限的队列；错误配置不构造入口。
-pub(crate) fn bounded_queue_with_limits<T>(
+pub(crate) fn bounded_queue_with_read_lane<T>(
     limits: IngressLimits,
+    read_lane: bool,
 ) -> Result<(Producer<T>, Consumer<T>), ()> {
     if limits.capacity == 0
         || limits.mutation_reserved_slots == 0
@@ -315,6 +402,7 @@ pub(crate) fn bounded_queue_with_limits<T>(
     }
     let shared = Arc::new(Shared {
         queue: ArrayQueue::new(limits.capacity),
+        reads: read_lane.then(|| ArrayQueue::new(limits.capacity)),
         closed: AtomicBool::new(false),
         route_fenced: AtomicBool::new(false),
         wait_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -322,6 +410,7 @@ pub(crate) fn bounded_queue_with_limits<T>(
         wait_overflow: AtomicBool::new(false),
         admission: Mutex::new(Admission {
             closed: false,
+            order: VecDeque::with_capacity(if read_lane { limits.capacity } else { 0 }),
             query: 0,
             control: 0,
             limits,
@@ -333,6 +422,14 @@ pub(crate) fn bounded_queue_with_limits<T>(
         },
         Consumer { shared },
     ))
+}
+
+/// 按单队列配置测试入口，包含生产使用的准入配额。
+#[cfg(test)]
+pub(crate) fn bounded_queue_with_limits<T>(
+    limits: IngressLimits,
+) -> Result<(Producer<T>, Consumer<T>), ()> {
+    bounded_queue_with_read_lane(limits, false)
 }
 
 /// 构造仅用于变更消息的固定容量队列。
@@ -349,8 +446,29 @@ pub(crate) fn bounded_queue<T>(capacity: usize) -> (Producer<T>, Consumer<T>) {
 
 #[cfg(test)]
 mod tests {
-    use super::bounded_queue;
+    use super::{IngressClass, IngressLimits, bounded_queue, bounded_queue_with_read_lane};
 
+    #[test]
+    fn blocked_reader_keeps_mutations_queued_and_preserves_their_fifo() {
+        let (tx, mut rx) = bounded_queue_with_read_lane(
+            IngressLimits {
+                capacity: 4,
+                mutation_reserved_slots: 1,
+                max_query_inflight: 1,
+                max_control_inflight: 1,
+            },
+            true,
+        )
+        .unwrap();
+        tx.try_push(10).unwrap();
+        tx.push_to_lane(20, IngressClass::Query, true).unwrap();
+        tx.try_push(30).unwrap();
+        assert_eq!(rx.pop_from_lanes(Some(false)), Some(20));
+        assert_eq!(rx.pop_from_lanes(Some(false)), None);
+        assert_eq!(tx.observation().0, 2);
+        assert_eq!(rx.pop(), Some(10));
+        assert_eq!(rx.pop(), Some(30));
+    }
     #[test]
     fn full_queue_returns_original_message_and_keeps_fifo() {
         let (producer, mut consumer) = bounded_queue(2);

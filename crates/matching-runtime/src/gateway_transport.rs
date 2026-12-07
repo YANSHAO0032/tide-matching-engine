@@ -199,8 +199,8 @@ where
                 .map_err(GatewayTransportError::Io)?;
             let frame = matching_protocol::decode_frame(&bytes, self.max_frame)
                 .map_err(GatewayTransportError::Frame)?;
-            if !self.health.ready() {
-                self.reject_not_ready(stream, frame.request_id)?;
+            if let Err(reason) = self.health.check_admission() {
+                self.reject_request(stream, frame.request_id, reason)?;
                 continue;
             }
             // 完整帧通过长度与 CRC 检查后，以会话认证身份读取栅栏。检查在风险授权和全局身份分配之前。
@@ -349,17 +349,17 @@ where
                     })
                 };
                 let reply = match submitted {
-                    Some(Ok(receiver)) => receiver
+                    Ok(Ok(receiver)) => receiver
                         .recv_timeout(self.timeout)
                         .map_err(|_| GatewayTransportError::ResponseUnknown)?,
-                    None => {
-                        self.reject_not_ready(stream, request_id)?;
+                    Err(reason) => {
+                        self.reject_request(stream, request_id, reason)?;
                         continue 'requests;
                     }
-                    Some(Err(crate::GatewayError::Route)) => Err(crate::FormalError::Rejected(
+                    Ok(Err(crate::GatewayError::Route)) => Err(crate::FormalError::Rejected(
                         matching_domain::RejectReason::StaleRouteEpoch,
                     )),
-                    Some(Err(error)) => {
+                    Ok(Err(error)) => {
                         if let Some(reason) = error.ingress_reason() {
                             let bytes = matching_protocol::encode_rejection(
                                 request_id,
@@ -476,21 +476,6 @@ where
             .write_all(&bytes)
             .map_err(GatewayTransportError::Io)?;
         Ok(None)
-    }
-
-    /// 对尚未进入分片的未就绪请求返回稳定过载原因。
-    ///
-    /// 初次检查发生在登记意图前；最终准入检查可能发生在登记意图后。
-    fn reject_not_ready(
-        &self,
-        stream: &mut impl Write,
-        request_id: u64,
-    ) -> Result<(), GatewayTransportError> {
-        self.reject_request(
-            stream,
-            request_id,
-            matching_domain::RejectReason::EngineBusy,
-        )
     }
 
     /// 将前置拒绝作为关联到原请求身份的稳定线协议响应返回。
