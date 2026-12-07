@@ -105,7 +105,7 @@ pub struct FencedLogWriter {
     epoch: u64,
     /// 随租约绑定的写者证书；旧接口不绑定证书。
     peer_certificate: Option<Vec<u8>>,
-    /// 本写者已登记的连续复制意图末尾。
+    /// 从接任时的权威提交水位起算，加上本写者已登记的连续意图。批次部分提交时，此水位可以领先提交头。
     prepared_through: u64,
     /// 本实例是否已经失效或结果未知。
     invalidated: bool,
@@ -474,7 +474,7 @@ impl FencedLog {
             .ok_or_else(|| corrupt("已确认日志记录缺失"))?;
         Ok(Some(self.decode_meta(seq, &meta, None)?))
     }
-    /// 读取尚未提交的指定纪元复制意图；不存在时返回空值。
+    /// 按纪元和序号读取已登记的复制意图，缺失时返回空值。提交记录后仍可读取原意图。
     pub fn read_prepared(&self, epoch: u64, seq: u64) -> io::Result<Option<WalRecord>> {
         self.read_prepared_with_deadline(epoch, seq, None)
     }
@@ -826,7 +826,7 @@ impl FencedLogWriter {
         let result = (|| {
             self.verify_bound_lease(deadline)?;
             let head = self.log.committed_until(deadline)?;
-            if self.prepared_through != head {
+            if self.prepared_through < head {
                 return Err(corrupt("写者前缀与权威水位不一致"));
             }
             let client = self.client_for_deadline(Some(deadline))?;
@@ -873,7 +873,7 @@ impl FencedLogWriter {
         let result = (|| {
             self.verify_bound_lease(deadline)?;
             let head = self.log.committed_until(deadline)?;
-            if head == 0 || self.prepared_through != head {
+            if head == 0 || self.prepared_through < head {
                 return Err(corrupt("摘要水位不是当前权威前缀"));
             }
             let client = self.client_for_deadline(Some(deadline))?;
@@ -920,7 +920,8 @@ impl FencedLogWriter {
             let (head_revision, bytes) = client
                 .get(self.log.head().as_bytes())?
                 .ok_or_else(|| corrupt("权威水位缺失"))?;
-            if checked_u64(&bytes, b"FLH1")? != seq || self.prepared_through != seq {
+            // 已登记但尚待备机同步的批次后缀可以领先；摘要只绑定权威已提交记录。
+            if checked_u64(&bytes, b"FLH1")? != seq || self.prepared_through < seq {
                 return Err(corrupt("摘要不对应当前权威水位"));
             }
             if self
@@ -1144,7 +1145,7 @@ impl FencedLogWriter {
     /// 从已认证备节点取得持久前缀，完整核对后采纳同步尾部。
     ///
     /// 调用方须验证快照与连接身份；返回后备节点仍暂停，主节点也须恢复状态才能开放流量。
-    /// 接收、校验或事务结果未知时使当前写者失效；此入口暂不提供备节点恢复确认。
+    /// 接收、校验或事务出错会使当前写者失效。恢复确认由调用方在重放校验之后另行发送。
     pub fn reconcile_remote_prefix(
         &mut self,
         stream: &mut impl crate::ReplicationStream,
@@ -1344,6 +1345,10 @@ impl FencedLogWriter {
             return Err(io::Error::other("模拟采纳响应丢失"));
         }
         check_deadline(Some(deadline))
+    }
+    /// 在启动同纪元复制会话时读取权威提交基线。
+    pub(crate) fn replication_baseline(&self, deadline: std::time::Instant) -> io::Result<u64> {
+        self.log.committed_until(deadline)
     }
     /// 返回供经认证的备节点核验的当前写者身份。
     pub fn replica_identity(&self) -> ReplicaWriterIdentity {

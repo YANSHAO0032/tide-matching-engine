@@ -431,27 +431,28 @@ fn client_rejects_wrong_server_pin() {
     });
 }
 
+use matching_persistence::{DurableAppender, WalRecord};
+
+/// 供写权核验和心跳测试使用的本地写入器。触发 WAL 追加或同步即令测试失败。
+struct NoWrite;
+impl DurableAppender for NoWrite {
+    fn would_rotate(&self, _: &WalRecord) -> std::io::Result<bool> {
+        panic!("写权查验不应访问 WAL")
+    }
+    fn append(&mut self, _: &WalRecord) -> std::io::Result<()> {
+        panic!("写权查验不应追加 WAL")
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        panic!("写权查验不应同步 WAL")
+    }
+}
+
 /// 连续核验超过最初申请的租约时长，期间应持续续租。显式撤销后，同一主节点应被拒绝。
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn control_owner_verification_renews_authenticated_writer_and_fails_after_revoke() {
     use matching_control::{EtcdClient, FencedLog, ReplicatedAppender};
     use matching_domain::{ClusterId, ShardId};
-    use matching_persistence::{DurableAppender, WalRecord};
-
-    // 该入口仅查验写权。若误触 WAL 或同步，测试立即失败。
-    struct NoWrite;
-    impl DurableAppender for NoWrite {
-        fn would_rotate(&self, _: &WalRecord) -> std::io::Result<bool> {
-            panic!("写权查验不应访问 WAL")
-        }
-        fn append(&mut self, _: &WalRecord) -> std::io::Result<()> {
-            panic!("写权查验不应追加 WAL")
-        }
-        fn sync(&mut self) -> std::io::Result<()> {
-            panic!("写权查验不应同步 WAL")
-        }
-    }
     let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS").unwrap();
     let client = EtcdClient::new(
         endpoints.split(',').map(str::to_owned).collect(),
@@ -506,4 +507,111 @@ fn control_owner_verification_renews_authenticated_writer_and_fails_after_revoke
         done.send(()).unwrap();
         worker.join().unwrap();
     });
+}
+
+/// 写权仍有效且查验请求持续到达时，认证备机断线也应在心跳期限内被发现。
+#[test]
+#[ignore = "需要独立本地 etcd 测试集群"]
+fn continuous_owner_verification_cannot_hide_a_disconnected_standby() {
+    use matching_control::{EtcdClient, FencedLog, ReplicatedAppender};
+    use matching_domain::{ClusterId, ShardId};
+    use matching_persistence::{
+        DurabilityConfig, DurabilityMode, DurableBatcher, FencedStandbyReplica, Profile,
+        ReplicaEpochStore, ReplicationMode, StandbyReplica,
+    };
+
+    let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS")
+        .unwrap()
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let control = EtcdClient::new(endpoints, Duration::from_secs(3), true).unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("tide-owner-heartbeat-{}-{stamp}", std::process::id());
+    let epoch_file = std::env::temp_dir().join(&name);
+    let (cluster, shard) = (ClusterId(196), ShardId(197));
+    let log = FencedLog::new(control, &format!("/tide-test/{name}"), cluster, shard).unwrap();
+    let writer = log.acquire_bound(15, CLIENT).unwrap();
+    let identity = writer.replica_identity();
+    let local = DurableBatcher::new_with_config(
+        NoWrite,
+        DurabilityConfig {
+            profile: Profile::Development,
+            mode: DurabilityMode::FsyncEach,
+            replication: ReplicationMode::LocalDurable,
+            crash_recovery_required: true,
+            ha_enabled: false,
+            allow_data_loss_on_failover: false,
+        },
+        identity.epoch,
+    )
+    .unwrap();
+    let replica = StandbyReplica::new(local, cluster.0, shard.0, identity.epoch, 1).unwrap();
+    let mut standby = FencedStandbyReplica::new(
+        replica,
+        ReplicaEpochStore::create(&epoch_file, cluster.0, shard.0, identity.epoch, 0).unwrap(),
+    )
+    .unwrap();
+    let deadline = || Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+    matching_control::activate_replica_writer(&log, &mut standby, identity, deadline()).unwrap();
+    standby
+        .confirm_reconciled(0, |_, _, _| {
+            log.verify_bound_replica_writer(identity, CLIENT, deadline())
+        })
+        .unwrap();
+    let (client, server) = configs();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (socket, _) = listener.accept().unwrap();
+            let mut tls = TlsReplicaStream::accept(socket, server, CLIENT, deadline()).unwrap();
+            assert!(
+                matching_control::serve_authenticated_replica_request(
+                    &mut tls,
+                    &log,
+                    &mut standby,
+                    identity,
+                    1,
+                    32 * 1024 * 1024,
+                    Duration::from_secs(3)
+                )
+                .unwrap()
+                .is_none()
+            );
+            // 启动的基线心跳已确认。随后直接关连接，双方的业务 WAL 始终为空。
+        });
+        let tls = TlsReplicaStream::connect(
+            std::net::TcpStream::connect(addr).unwrap(),
+            client,
+            ServerName::try_from("server.test").unwrap(),
+            SERVER,
+            deadline(),
+        )
+        .unwrap();
+        let mut appender = ReplicatedAppender::new_authenticated_reconnecting(
+            NoWrite,
+            tls,
+            writer,
+            32 * 1024 * 1024,
+            Duration::from_secs(2),
+            |_| Err(std::io::ErrorKind::ConnectionRefused.into()),
+        )
+        .unwrap();
+        peer.join().unwrap();
+        let until = deadline();
+        let health = appender.health_handle();
+        while health.ready() {
+            assert!(Instant::now() < until, "持续核验写权掩盖了备机断线");
+            appender.verify_control_owner(identity.epoch).unwrap();
+        }
+        assert_eq!(log.committed().unwrap(), 0);
+        log.verify_bound_replica_writer(identity, CLIENT, deadline())
+            .unwrap();
+    });
+    drop(standby);
+    std::fs::remove_file(epoch_file).unwrap();
 }

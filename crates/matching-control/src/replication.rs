@@ -1,4 +1,4 @@
-//! 在已认证、有期限的外部流上交换有界 WAL 批次。
+//! 在已认证且设有时限的流上交换持久栅栏、恢复确认、心跳和有界 WAL 批次。
 use matching_persistence::{
     DurableAppender, FencedStandbyReplica, ReplicaDurableAck, StandbyReplica, WalRecord,
 };
@@ -500,12 +500,172 @@ pub fn receive_authenticated_replication_batch(
         inner: stream,
         deadline,
     };
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "复制期限已过"))?;
-    receive_replication_batch(
+    let mut header = [0; 8];
+    bounded.read_exact(&mut header)?;
+    receive_bound_batch(
         &mut bounded,
+        log,
+        standby,
+        identity,
+        &peer,
+        BatchLimits {
+            max_batch,
+            max_frame,
+            deadline,
+        },
+        header,
+    )
+}
+
+/// 单次接收共用的批次资源和截止时间。
+struct BatchLimits {
+    /// 最大传输记录数。
+    max_batch: usize,
+    /// 单帧最大字节数。
+    max_frame: usize,
+    /// 共用的操作期限。
+    deadline: Instant,
+}
+
+/// 备机重启时，以双向认证的原主写者核对创世以来的 WAL 及持久意图，恢复同纪元复制。
+/// 该入口在处理首个心跳前调用；权威提交水位之后的记录只作为重传的比对依据。
+pub fn restore_authenticated_replica_session(
+    stream: &crate::TlsReplicaStream,
+    log: &crate::FencedLog,
+    standby: &mut FencedStandbyReplica<
+        matching_persistence::RegisteredAppender<matching_persistence::FileManifestStorage>,
+    >,
+    identity: crate::ReplicaWriterIdentity,
+    deadline: Instant,
+) -> io::Result<u64> {
+    standby.suspend();
+    let verify_owner =
+        || log.verify_bound_replica_writer(identity, stream.peer_certificate(), deadline);
+    verify_owner()?;
+    standby.reopen_same_epoch(
+        identity.cluster_id,
+        identity.shard_id,
+        identity.epoch,
+        |records| {
+            let head = log.committed_until(deadline)?;
+            let mut tail_bytes = 16_usize;
+            for record in records {
+                if record.shard_seq <= head {
+                    if log.read_until(record.shard_seq, deadline)?.as_ref() != Some(record) {
+                        return Err(invalid("备机已提交记录与权威不一致"));
+                    }
+                } else {
+                    if record.epoch != identity.epoch {
+                        return Err(invalid("待确认后缀纪元不一致"));
+                    }
+                    tail_bytes = tail_bytes
+                        .checked_add(68)
+                        .and_then(|n| n.checked_add(record.payload.len()))
+                        .filter(|n| *n <= MAX_FRAME)
+                        .ok_or_else(|| invalid("待确认后缀超过单个复制帧"))?;
+                    log.verify_active_prepared(record, deadline)?;
+                }
+            }
+            verify_owner()?;
+            if head != log.committed_until(deadline)? {
+                return Err(invalid("核对期间权威提交水位变化"));
+            }
+            Ok(head)
+        },
+    )
+}
+
+/// 处理同纪元复制会话的一次请求。心跳返回空值，数据帧返回实际同步的连续前缀。
+pub fn serve_authenticated_replica_request<A: DurableAppender>(
+    stream: &mut crate::TlsReplicaStream,
+    log: &crate::FencedLog,
+    standby: &mut FencedStandbyReplica<A>,
+    identity: crate::ReplicaWriterIdentity,
+    max_batch: usize,
+    max_frame: usize,
+    timeout: Duration,
+) -> io::Result<Option<ReplicaDurableAck>> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .filter(|_| !timeout.is_zero())
+        .ok_or_else(|| invalid("复制接收期限无效"))?;
+    let peer = stream.peer_certificate().to_vec();
+    let mut stream = crate::replicated_appender::DeadlineStream {
+        inner: stream,
+        deadline,
+    };
+    let mut header = [0; 8];
+    stream.read_exact(&mut header)?;
+    log.verify_bound_replica_writer(identity, &peer, deadline)?;
+    if &header[..4] == b"RPH1" {
+        let mut request = [0; 36];
+        request[..8].copy_from_slice(&header);
+        stream.read_exact(&mut request[8..])?;
+        if request != resume_frame(b"RPH1", identity, 0) {
+            return Err(invalid("心跳身份或校验不一致"));
+        }
+        let seq = standby.active_prefix(identity.cluster_id, identity.shard_id, identity.epoch)?;
+        stream.write_all(&resume_frame(b"RPH2", identity, seq))?;
+        stream.flush()?;
+        return Ok(None);
+    }
+    receive_bound_batch(
+        &mut stream,
+        log,
+        &mut PrefixSink(standby),
+        identity,
+        &peer,
+        BatchLimits {
+            max_batch,
+            max_frame,
+            deadline,
+        },
+        header,
+    )
+    .map(Some)
+}
+
+/// 持有备节点写者的独占借用，按备机的单次同步上限处理已校验的数据帧。
+struct PrefixSink<'a, A>(&'a mut FencedStandbyReplica<A>);
+
+impl<A: DurableAppender> ReplicaBatchSink for PrefixSink<'_, A> {
+    fn append_verified(
+        &mut self,
+        records: &[WalRecord],
+        now: Instant,
+    ) -> io::Result<ReplicaDurableAck> {
+        self.0.append_prefix(records, now)
+    }
+}
+
+/// 在已认证连接上查询绑定写者可用的备机持久水位。
+pub(crate) fn probe_replica(
+    stream: &mut (impl Read + Write),
+    identity: crate::ReplicaWriterIdentity,
+) -> io::Result<u64> {
+    stream.write_all(&resume_frame(b"RPH1", identity, 0))?;
+    stream.flush()?;
+    let mut reply = [0; 36];
+    stream.read_exact(&mut reply)?;
+    let seq = u64_at(&reply[24..32])?;
+    if reply != resume_frame(b"RPH2", identity, seq) {
+        return Err(invalid("备节点心跳确认身份或校验无效"));
+    }
+    Ok(seq)
+}
+
+fn receive_bound_batch(
+    stream: &mut (impl Read + Write),
+    log: &crate::FencedLog,
+    standby: &mut impl ReplicaBatchSink,
+    identity: crate::ReplicaWriterIdentity,
+    peer: &[u8],
+    limits: BatchLimits,
+    header: [u8; 8],
+) -> io::Result<ReplicaDurableAck> {
+    let deadline = limits.deadline;
+    receive_frame(
+        stream,
         standby,
         &mut |record: &WalRecord, record_deadline: Instant| {
             if (record.cluster_id, record.shard_id, record.epoch)
@@ -517,12 +677,11 @@ pub fn receive_authenticated_replication_batch(
                 ));
             }
             let limit = record_deadline.min(deadline);
-            log.verify_bound_replica_writer(identity, &peer, limit)?;
+            log.verify_bound_replica_writer(identity, peer, limit)?;
             log.verify_active_prepared(record, limit)
         },
-        max_batch,
-        max_frame,
-        remaining,
+        limits,
+        header,
     )
 }
 
@@ -564,7 +723,7 @@ fn u64_at(bytes: &[u8]) -> io::Result<u64> {
     ))
 }
 
-/// 发送一批连续记录并验证备节点返回的持久确认。
+/// 发送一批连续记录并核对回复的身份和范围。有效确认从批首开始，末序号可以小于批末。
 ///
 /// 调用方必须提供已认证的双向流并设置读写期限；此函数不得在撮合线程调用。
 /// 出错或结果未知后应关闭连接，并通过已验证的连续前缀恢复。
@@ -651,7 +810,7 @@ pub fn send_replication_batch(
         || result.shard_id != first.shard_id
         || result.epoch != first.epoch
         || result.first_seq != first.shard_seq
-        || result.through_seq != expected
+        || !(first.shard_seq..=expected).contains(&result.through_seq)
     {
         return Err(invalid("复制确认身份或范围不一致"));
     }
@@ -687,6 +846,32 @@ pub fn receive_replication_batch(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "复制接收期限越界"))?;
     let mut header = [0_u8; 8];
     stream.read_exact(&mut header)?;
+    receive_frame(
+        stream,
+        standby,
+        verifier,
+        BatchLimits {
+            max_batch,
+            max_frame,
+            deadline,
+        },
+        header,
+    )
+}
+
+fn receive_frame(
+    stream: &mut (impl Read + Write),
+    standby: &mut impl ReplicaBatchSink,
+    verifier: &mut impl ReplicaIntentVerifier,
+    limits: BatchLimits,
+    header: [u8; 8],
+) -> io::Result<ReplicaDurableAck> {
+    let BatchLimits {
+        max_batch,
+        max_frame,
+        deadline,
+    } = limits;
+    validate_limit(max_frame)?;
     if &header[..4] != b"RPL1" {
         return Err(invalid("复制帧标识无效"));
     }

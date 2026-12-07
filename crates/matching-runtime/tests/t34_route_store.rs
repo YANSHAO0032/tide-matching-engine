@@ -789,7 +789,7 @@ fn timed_out_monitored_update_can_commit_and_must_fail_closed() {
 fn direct_update_does_not_resume_after_renewal_failure() {
     use matching_orderbook::{ProductionOrderBook, QueuePriorityPolicy};
     use matching_runtime::{RouteAuthority, RouteCoordinator, Shard};
-    /// 模拟路由权威，依次保存路由状态与续约次数。
+    /// 第一项在同一把锁下保存路由版本和路由表，第二项统计续约请求次数，包含失败的请求。
     struct Authority(std::sync::Mutex<(u64, RouteTable)>, usize);
     impl RouteAuthority for Authority {
         fn requires_monitor(&self) -> bool {

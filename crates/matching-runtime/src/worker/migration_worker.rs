@@ -4,7 +4,7 @@ use crate::{MarketRoute, MigrationId};
 use matching_persistence::DurableAppender;
 use std::{io, path::PathBuf};
 
-/// 普通快照和受迁移身份约束的快照共用同一捕获顺序点。
+/// 单写者捕获快照后的回复通道。普通快照读取已应用前缀，迁移快照还须核对迁移身份和停写状态。
 pub(super) enum SnapshotReply {
     /// 普通调用者接收镜像或容量错误。
     Ordinary(SyncSender<Result<SnapshotImage, SnapshotError>>),

@@ -650,6 +650,7 @@ pub fn decode_reject_reason(
         4006 => ControlFenceActive,
         5001 => ArithmeticOverflow,
         5002 => EngineBusy,
+        5004 => ReplicationUnavailable,
         5005 => StalePrimaryEpoch,
         5006 => PrioritySpaceExhaustion,
         _ => return Err(SnapshotWireError),

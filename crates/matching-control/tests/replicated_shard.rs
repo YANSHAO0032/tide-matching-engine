@@ -1,4 +1,8 @@
 //! 验证正式分片通过认证复制写入双侧真实 WAL。
+#[path = "replicated_shard/live_replication.rs"]
+mod live_replication;
+#[path = "../../matching-runtime/tests/t36_support/tcp.rs"]
+mod tcp;
 use matching_control::{
     EtcdClient, EtcdRouteAuthority, FencedLog, ReplicatedAppender, TlsReplicaStream,
 };
@@ -20,6 +24,34 @@ use matching_runtime::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const CLIENT_CERT: &[u8] = include_bytes!("fixtures/test-client.der");
+const SERVER_CERT: &[u8] = include_bytes!("fixtures/test-server.der");
+
+fn replica_tls_configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+    let ca = include_bytes!("fixtures/test-ca.der");
+    let client_config = Arc::new(
+        matching_control::replica_client_config(
+            &[ca],
+            vec![CertificateDer::from(CLIENT_CERT.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                include_bytes!("fixtures/test-client-key.der").to_vec(),
+            )),
+        )
+        .unwrap(),
+    );
+    let server_config = Arc::new(
+        matching_control::replica_server_config(
+            &[ca],
+            vec![CertificateDer::from(SERVER_CERT.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                include_bytes!("fixtures/test-server-key.der").to_vec(),
+            )),
+        )
+        .unwrap(),
+    );
+    (client_config, server_config)
+}
 
 fn fee_update_command(id: u128, market: MarketId) -> CommandEnvelope {
     let tier = matching_domain::FeeTier {
@@ -300,31 +332,11 @@ fn run_shard_with_replication(
         shard_id,
     )
     .unwrap();
-    let client_cert = include_bytes!("fixtures/test-client.der");
-    let server_cert = include_bytes!("fixtures/test-server.der");
-    let ca = include_bytes!("fixtures/test-ca.der");
+    let client_cert = CLIENT_CERT;
+    let server_cert = SERVER_CERT;
     let writer = log.acquire_bound(30, client_cert).unwrap();
     let identity = writer.replica_identity();
-    let client_config = Arc::new(
-        matching_control::replica_client_config(
-            &[ca],
-            vec![CertificateDer::from(client_cert.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                include_bytes!("fixtures/test-client-key.der").to_vec(),
-            )),
-        )
-        .unwrap(),
-    );
-    let server_config = Arc::new(
-        matching_control::replica_server_config(
-            &[ca],
-            vec![CertificateDer::from(server_cert.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                include_bytes!("fixtures/test-server-key.der").to_vec(),
-            )),
-        )
-        .unwrap(),
-    );
+    let (client_config, server_config) = replica_tls_configs();
     let local = RegisteredAppender::new(
         SegmentWriter::new(root.join("standby-wal"), 4096).unwrap(),
         ManifestManager::<FileManifestStorage>::open(root.join("standby-manifest")).unwrap(),
@@ -801,6 +813,25 @@ fn run_shard_with_replication(
                     return;
                 }
                 assert_eq!(resumed.unwrap(), if lag_digest { 2 } else { 1 });
+                if first_digest_failure {
+                    // 接任后的新会话先核对水位，然后沿用同一连接接收业务批次。
+                    loop {
+                        let ack = matching_control::serve_authenticated_replica_request(
+                            &mut stream,
+                            &log,
+                            &mut standby,
+                            next_identity,
+                            8,
+                            32 * 1024 * 1024,
+                            Duration::from_secs(5),
+                        )
+                        .unwrap();
+                        if let Some(ack) = ack {
+                            assert_eq!(ack.through_seq, 2);
+                            return;
+                        }
+                    }
+                }
                 matching_control::receive_authenticated_replication_batch(
                     &mut stream,
                     &log,
@@ -877,6 +908,24 @@ fn run_shard_with_replication(
                 )
             }
             .unwrap();
+            let recovery = if first_digest_failure {
+                let tls_config = Arc::clone(&client_config);
+                recovery.with_reconnect(move |until| {
+                    let socket = std::net::TcpStream::connect_timeout(
+                        &address,
+                        until.saturating_duration_since(Instant::now()),
+                    )?;
+                    TlsReplicaStream::connect(
+                        socket,
+                        tls_config.clone(),
+                        ServerName::try_from("server.test").unwrap(),
+                        SERVER_CERT,
+                        until,
+                    )
+                })
+            } else {
+                recovery
+            };
             let result = Shard::recover_replicated_group_with_genesis(
                 root.join("primary-wal"),
                 root.join("primary-manifest"),

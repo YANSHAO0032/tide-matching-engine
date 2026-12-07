@@ -153,7 +153,7 @@ pub trait DurableAppender {
             "写入器未提供复制写权凭据",
         ))
     }
-    /// 判断下一条记录是否需要关闭当前 segment。
+    /// 判断追加下一条记录前是否需要先封闭当前批次。文件写入器检查段边界，复制写入器还检查帧容量。
     fn would_rotate(&self, record: &WalRecord) -> io::Result<bool>;
     /// 按顺序追加记录。
     fn append(&mut self, record: &WalRecord) -> io::Result<()>;
@@ -162,6 +162,14 @@ pub trait DurableAppender {
     /// 取走已核验的备节点持久确认；普通本地写入器不提供确认。
     fn take_replica_ack(&mut self) -> Option<ReplicaDurableAck> {
         None
+    }
+    /// 是否支持同纪元补传。支持时，已入批记录可在断连期间完成本地同步，并保留到备机确认。
+    fn supports_replication_retry(&self) -> bool {
+        false
+    }
+    /// 在同纪元推进已有尾部或检查恢复状态。本次没有新确认时返回空值，权威或数据错误向上传递。
+    fn retry_replication(&mut self) -> io::Result<Option<ReplicaDurableAck>> {
+        Ok(None)
     }
     /// 返回已知复制链健康状态；本地写入器不提供此观测。
     fn replication_ready(&self) -> Option<bool> {
@@ -221,6 +229,12 @@ impl DurableAppender for BoxedDurableAppender {
     fn take_replica_ack(&mut self) -> Option<ReplicaDurableAck> {
         self.0.take_replica_ack()
     }
+    fn supports_replication_retry(&self) -> bool {
+        self.0.supports_replication_retry()
+    }
+    fn retry_replication(&mut self) -> io::Result<Option<ReplicaDurableAck>> {
+        self.0.retry_replication()
+    }
     fn replication_ready(&self) -> Option<bool> {
         self.0.replication_ready()
     }
@@ -259,13 +273,15 @@ pub struct DurableBatcher<A> {
     pending_first: Option<u64>,
     /// 未同步批次固定的集群与分片身份。
     pending_identity: Option<(u16, u16)>,
+    /// 已同步但尚待备节点确认的批次身份。
+    awaiting_identity: Option<(u16, u16)>,
     /// 未同步记录数量。
     pending_count: usize,
     /// 调用方提供的批次首条记录追加时刻，用于判断批次期限。
     pending_since: Option<Instant>,
     /// 首条记录追加成功后的单调时钟起点，仅用于观测。
     pending_observed_since: Option<Instant>,
-    /// 备节点是否可接收新的变更。
+    /// 外部设置的备机可用标志，追加记录时还要检查写入器健康状态或有无待确认尾部。
     standby_available: bool,
     /// I/O 或序号错误后永久停止。
     halted: bool,
@@ -295,6 +311,7 @@ impl<A: DurableAppender> DurableBatcher<A> {
             last_appended: self.last_appended,
             pending_first: self.pending_first,
             pending_identity: self.pending_identity,
+            awaiting_identity: self.awaiting_identity,
             pending_count: self.pending_count,
             pending_since: self.pending_since,
             pending_observed_since: self.pending_observed_since,
@@ -337,6 +354,7 @@ impl<A: DurableAppender> DurableBatcher<A> {
             last_appended: 0,
             pending_first: None,
             pending_identity: None,
+            awaiting_identity: None,
             pending_count: 0,
             pending_since: None,
             pending_observed_since: None,
@@ -364,7 +382,7 @@ impl<A: DurableAppender> DurableBatcher<A> {
     pub fn digest_checkpoint_required(&self) -> bool {
         self.appender.digest_checkpoint_required()
     }
-    /// 只在备节点持久策略的完整提交顺序点登记摘要；失败后停止后续写入。
+    /// 为当前已提交水位登记摘要。批次末尾仍可有待备机确认的记录，底层登记错误会停止续写。
     pub fn checkpoint_digest(
         &mut self,
         seq: u64,
@@ -432,13 +450,58 @@ impl<A: DurableAppender> DurableBatcher<A> {
     pub fn appender(&self) -> &A {
         &self.appender
     }
+    /// 判断当前批次是否必须在追加指定记录前关闭（本地段或复制帧已满）。
+    pub fn would_flush_before(&self, record: &WalRecord) -> io::Result<bool> {
+        if self.pending_count == 0 {
+            return Ok(false);
+        }
+        self.appender.would_rotate(record)
+    }
+    /// 仅重试已经本地同步的记录或探测同一纪元的连接，不重新追加 WAL。
+    pub fn retry_replication(&mut self) -> io::Result<()> {
+        if self.halted {
+            return Err(io::Error::other("持久写入器已停止"));
+        }
+        if self.watermark.mode == ReplicationMode::StandbyDurable {
+            match self.appender.retry_replication() {
+                Ok(Some(ack)) => self.accept_replica_ack(ack)?,
+                Ok(None) => {}
+                Err(error) => {
+                    self.halted = true;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn accept_replica_ack(&mut self, ack: ReplicaDurableAck) -> io::Result<()> {
+        if self.awaiting_identity != Some((ack.cluster_id, ack.shard_id))
+            || ack.epoch != self.expected_epoch
+            || self
+                .watermark
+                .advance_standby(ack.first_seq, ack.through_seq)
+                .is_err()
+        {
+            self.halted = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "备节点确认身份或连续前缀无效",
+            ));
+        }
+        if self.committed() == self.local_durable() {
+            self.awaiting_identity = None;
+        }
+        Ok(())
+    }
     /// 顺序追加记录并按配置同步；`now` 只用于判断批次时限。
     pub fn append_at(&mut self, record: &WalRecord, now: Instant) -> io::Result<()> {
         if self.halted {
             return Err(io::Error::other("持久写入器已停止"));
         }
         if self.watermark.mode == ReplicationMode::StandbyDurable
-            && (!self.standby_available || self.appender.replication_ready() == Some(false))
+            && (!self.standby_available
+                || (!self.appender.supports_replication_retry()
+                    && self.appender.replication_ready() == Some(false)))
         {
             return Err(io::Error::other("备节点不可用"));
         }
@@ -462,6 +525,13 @@ impl<A: DurableAppender> DurableBatcher<A> {
         };
         if rotate && self.pending_count != 0 {
             self.flush()?;
+        }
+        // 轮转或时限可能刚同步了上一批；它的尾部未获确认时，下一条须留给重试。
+        if self.appender.supports_replication_retry() && self.committed() != self.local_durable() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "上一批仍有待确认尾部",
+            ));
         }
         if self
             .pending_identity
@@ -552,22 +622,18 @@ impl<A: DurableAppender> DurableBatcher<A> {
                 "本地持久前缀不连续",
             ));
         }
-        if let Some(ack) = self.appender.take_replica_ack()
-            && (self.watermark.mode != ReplicationMode::StandbyDurable
-                || self.pending_identity != Some((ack.cluster_id, ack.shard_id))
-                || ack.epoch != self.expected_epoch
-                || ack.first_seq != first
-                || ack.through_seq != self.last_appended
-                || self
-                    .watermark
-                    .advance_standby(ack.first_seq, ack.through_seq)
-                    .is_err())
-        {
-            self.halted = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "备节点确认身份或连续前缀无效",
-            ));
+        if self.watermark.mode == ReplicationMode::StandbyDurable {
+            if self.awaiting_identity.is_some() && self.awaiting_identity != self.pending_identity {
+                self.halted = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "待确认前缀的分片身份变化",
+                ));
+            }
+            self.awaiting_identity = self.pending_identity;
+        }
+        if let Some(ack) = self.appender.take_replica_ack() {
+            self.accept_replica_ack(ack)?;
         }
         self.pending_first = None;
         self.pending_identity = None;
@@ -576,17 +642,25 @@ impl<A: DurableAppender> DurableBatcher<A> {
         self.pending_observed_since = None;
         Ok(())
     }
-    /// 在可信复制适配器验证持久确认后推进备节点连续前缀。
+    /// 由外部受信适配器提交持久确认；内建重连会话只接受自身已认证的回执。
     pub fn ack_standby_epoch(
         &mut self,
         epoch: u64,
         first: u64,
         last: u64,
     ) -> Result<(), DurabilityError> {
-        if self.halted || !self.standby_available || epoch != self.expected_epoch {
+        if self.halted
+            || !self.standby_available
+            || self.appender.supports_replication_retry()
+            || epoch != self.expected_epoch
+        {
             return Err(DurabilityError);
         }
-        self.watermark.advance_standby(first, last)
+        self.watermark.advance_standby(first, last)?;
+        if self.committed() == self.local_durable() {
+            self.awaiting_identity = None;
+        }
+        Ok(())
     }
 }
 
@@ -617,6 +691,8 @@ pub struct StandbyReplica<A> {
     epoch: u64,
     /// 单次允许的最大记录数量。
     max_batch: usize,
+    /// 重传时用来逐条比对的已同步记录。运行中保存最近一次前缀写入，重开时从磁盘恢复权威提交头以后的记录。
+    last_prefix: Vec<WalRecord>,
     /// 发生持久错误后永久停止确认。
     halted: bool,
 }
@@ -649,10 +725,64 @@ impl<A: DurableAppender> StandbyReplica<A> {
             shard,
             epoch,
             max_batch,
+            last_prefix: Vec::new(),
             halted: false,
         })
     }
 
+    /// 按本机上限同步新前缀。重传包含已同步记录时，逐条比对请求与缓存的重叠部分，确认止于实际核对的末序号。
+    pub fn append_prefix(
+        &mut self,
+        records: &[WalRecord],
+        now: Instant,
+    ) -> io::Result<ReplicaDurableAck> {
+        // 整帧的身份和序号有效后，才能同步其中受本机批次上限约束的前缀。
+        if records
+            .iter()
+            .any(|r| (r.cluster_id, r.shard_id, r.epoch) != (self.cluster, self.shard, self.epoch))
+            || records
+                .windows(2)
+                .any(|pair| pair[0].shard_seq.checked_add(1) != Some(pair[1].shard_seq))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "复制帧身份或序号不连续",
+            ));
+        }
+        let prefix = &records[..records.len().min(self.max_batch)];
+        let first = prefix
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "复制批次为空"))?;
+        if first.shard_seq <= self.batcher.committed() {
+            // 重启后备机每次同步的上限可能不同。只证明本次请求中与已同步 WAL 重叠的部分。
+            let count = prefix
+                .iter()
+                .take_while(|r| r.shard_seq <= self.batcher.committed())
+                .count();
+            let offset = self
+                .last_prefix
+                .first()
+                .and_then(|r| first.shard_seq.checked_sub(r.shard_seq))
+                .and_then(|delta| usize::try_from(delta).ok());
+            let matched = offset.and_then(|start| self.last_prefix.get(start..)?.get(..count));
+            if self.halted || first.epoch != self.epoch || matched != Some(&prefix[..count]) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "重传记录与最近持久前缀不一致",
+                ));
+            }
+            return Ok(ReplicaDurableAck {
+                cluster_id: self.cluster,
+                shard_id: self.shard,
+                epoch: self.epoch,
+                first_seq: first.shard_seq,
+                through_seq: prefix[count - 1].shard_seq,
+            });
+        }
+        let ack = self.append_batch(prefix, now)?;
+        self.last_prefix = prefix.to_vec();
+        Ok(ack)
+    }
     /// 验证完整连续批次，实际同步后返回该前缀的确认。
     pub fn append_batch(
         &mut self,
@@ -808,6 +938,34 @@ impl<A: DurableAppender> FencedStandbyReplica<A> {
         Ok(())
     }
 
+    /// 在已认证的当前纪元读取健康探测水位；写入或栅栏错误后保持关闭。
+    pub fn active_prefix(&self, cluster: u16, shard: u16, epoch: u64) -> io::Result<u64> {
+        if !self.active
+            || self.halted
+            || self.replica.halted
+            || (cluster, shard, epoch)
+                != (self.replica.cluster, self.replica.shard, self.replica.epoch)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "备节点未在当前纪元激活",
+            ));
+        }
+        Ok(self.replica.batcher.committed())
+    }
+
+    /// 在同一栅栏下按备机批次上限写入或核对重传前缀。
+    pub fn append_prefix(
+        &mut self,
+        records: &[WalRecord],
+        now: Instant,
+    ) -> io::Result<ReplicaDurableAck> {
+        if !self.active {
+            return Err(io::Error::other("备节点尚未通过权威校验"));
+        }
+        self.replica.append_prefix(records, now)
+    }
+
     /// 在调用方验证复制意图后写入；栅栏和批次均通过独占借用排序。
     pub fn append_batch(
         &mut self,
@@ -859,6 +1017,44 @@ impl RegisteredAppender<crate::FileManifestStorage> {
 }
 
 impl FencedStandbyReplica<RegisteredAppender<crate::FileManifestStorage>> {
+    /// 备机进程重开后核对原纪元的完整 WAL。校验回调须逐条比对权威记录及复制意图，
+    /// 返回同一主写者的已提交水位；仅缓存该水位以后的本地持久记录用于逐条确认重传。
+    pub fn reopen_same_epoch(
+        &mut self,
+        cluster: u16,
+        shard: u16,
+        epoch: u64,
+        verify: impl FnOnce(&[WalRecord]) -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        self.suspend();
+        let state = self.epochs.state();
+        if (state.cluster_id, state.shard_id, state.epoch) != (cluster, shard, epoch) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "重连写者与持久栅栏不同",
+            ));
+        }
+        let durable = self.activate(epoch, |_, _, _| Ok(()))?;
+        let mut records = self.fenced_records(0)?;
+        let head = verify(&records)?;
+        if head > durable || head < state.durable_seq {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "权威提交水位超出同纪元备机持久区间",
+            ));
+        }
+        let split = records.partition_point(|r| r.shard_seq <= head);
+        if records[split..].iter().any(|r| r.epoch != epoch) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "重传后缀包含旧纪元记录",
+            ));
+        }
+        self.replica.last_prefix = records.split_off(split);
+        self.confirm_reconciled(durable, |_, _, _| Ok(()))?;
+        Ok(durable)
+    }
+
     /// 在栅栏顺序点读取清单确认的备节点前缀；调用方须独占目录并验证快照。
     pub fn fenced_records(&self, snapshot_seq: u64) -> io::Result<Vec<WalRecord>> {
         let batcher = &self.replica.batcher;
@@ -885,7 +1081,7 @@ impl FencedStandbyReplica<RegisteredAppender<crate::FileManifestStorage>> {
 }
 
 impl DurableBatcher<RegisteredAppender<crate::FileManifestStorage>> {
-    /// 以严格清单确认的本地前缀初始化备节点持久续写。
+    /// 以严格清单确认的本地前缀初始化主节点的复制批处理器。工厂负责将本地写入器连接到已核验的备节点。
     ///
     /// 可信工厂必须保留传入的本地写入器，并独立完成同一基线的权威日志、
     /// 备节点、租约和业务重放协调；健康标志本身不构成这些事实的证明。
