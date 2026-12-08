@@ -15,8 +15,8 @@ mod snapshot;
 mod wal_gc;
 pub use durability::{
     BoxedDurableAppender, CommitWatermark, DurabilityConfig, DurabilityError, DurabilityMode,
-    DurableAppender, DurableBatcher, FencedStandbyReplica, Profile, RegisteredAppender,
-    ReplicaDurableAck, ReplicationMode, StandbyReplica,
+    DurableAppender, DurableBatcher, FencedStandbyReplica, PrimaryWriteFence, Profile,
+    RegisteredAppender, ReplicaDurableAck, ReplicationMode, StandbyReplica,
 };
 pub use manifest::{ManifestIntent, ManifestManager, ManifestState, ManifestStorage};
 pub use manifest_file::{FileManifestStorage, sync_directory};

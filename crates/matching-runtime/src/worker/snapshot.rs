@@ -297,8 +297,28 @@ impl SnapshotImage {
         use sha2::{Digest, Sha256};
         Ok(Sha256::digest(self.canonical_state(limit)?).into())
     }
+    /// 在原备机的持久水位计算晋升核对用的状态摘要。有记录时沿用末条 WAL 的纪元，空历史使用传入的原主任期。
+    pub fn promotion_source_digest(
+        &self,
+        previous_epoch: u64,
+        limit: usize,
+    ) -> Result<[u8; 32], SnapshotWireError> {
+        if self.snapshot_seq != 0 {
+            return self.state_digest(limit);
+        }
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(self.canonical_state_with_epoch(limit, previous_epoch)?).into())
+    }
     /// 按业务顺序编码分片状态以计算摘要。幂等窗口保留命令和会话身份，快照请求号与物理槽位不参与摘要。
     pub fn canonical_state(&self, limit: usize) -> Result<Vec<u8>, SnapshotWireError> {
+        self.canonical_state_with_epoch(limit, self.primary_epoch)
+    }
+    /// 使用指定写者纪元编码同一份状态。
+    fn canonical_state_with_epoch(
+        &self,
+        limit: usize,
+        epoch: u64,
+    ) -> Result<Vec<u8>, SnapshotWireError> {
         self.validate_managed_markets()?;
         let mut w = SnapshotEncoder::new(limit);
         w.u16(1)?;
@@ -306,7 +326,7 @@ impl SnapshotImage {
         w.u16(self.shard.get())?;
         w.u64(self.snapshot_seq)?;
         w.u64(self.now.get())?;
-        w.u64(self.primary_epoch)?;
+        w.u64(epoch)?;
         w.bytes(&route_bytes(&self.routes, limit)?)?;
         w.u32(u32::try_from(self.markets.len()).map_err(|_| SnapshotWireError)?)?;
         for (market, book) in &self.markets {
@@ -926,6 +946,39 @@ impl SnapshotImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_promotion_checks_shadow_digest_in_original_primary_epoch() {
+        let mut config = SnapshotRestoreConfig {
+            cluster: ClusterId(2),
+            shard: ShardId(3),
+            primary_epoch: 7,
+            routes: RouteTable::new([]).unwrap(),
+            user_capacity: 8,
+            idempotency: IdempotencyConfig::default(),
+            place: None,
+            expect_registry: true,
+            max_markets: 1,
+            max_bytes: 1024 * 1024,
+        };
+        let source = super::super::empty_recovery_candidate(&config, &[], 0)
+            .unwrap()
+            .image;
+        let shadow = source.state_digest(config.max_bytes).unwrap();
+        let previous = config.primary_epoch;
+        config.primary_epoch = 8;
+        let candidate = super::super::empty_recovery_candidate(&config, &[], 0)
+            .unwrap()
+            .image;
+        assert_eq!(candidate.snapshot_seq(), 0);
+        assert_ne!(candidate.state_digest(config.max_bytes).unwrap(), shadow);
+        assert_eq!(
+            candidate
+                .promotion_source_digest(previous, config.max_bytes)
+                .unwrap(),
+            shadow
+        );
+    }
 
     #[test]
     fn migration_recovery_requires_either_the_original_owner_or_the_exact_staged_epoch() {

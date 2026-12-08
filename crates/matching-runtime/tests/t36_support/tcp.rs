@@ -1,4 +1,4 @@
-//! 经并发的认证 TCP 连接验证复制阻塞、控制栅栏及业务准入的拒绝码。
+//! 经并发的认证 TCP 连接验证失去主写权、复制阻塞及控制栅栏等准入拒绝。
 use matching_domain::{CommandId, MarketId, OriginSessionId, StpKey, UserId};
 use matching_protocol::{BucketConfig, Frame, GatewayRateLimiters};
 use matching_runtime::*;
@@ -19,12 +19,14 @@ impl GatewayAuthenticator for Auth {
 }
 
 /// 每项用例依次给出帧类型、认证用户和预期拒绝码。分配命令身份或申请风险授权会使测试失败。
-/// 客户端核对请求身份和拒绝码后调用 `on_reply`，用于衔接必须等到该回复才能执行的测试动作。
+/// 客户端核对请求身份和拒绝码后调用 `on_reply`。若 `expect_drain_failure` 为真，
+/// 会话收尾必须因目标分片停止而失败，否则要求正常结束。
 pub fn assert_rejected(
     dir: &Path,
     market: MarketId,
     shards: &[ShardHandle],
     cases: &[(u16, u64, u16)],
+    expect_drain_failure: bool,
     on_reply: impl Fn() + Sync,
 ) {
     let health = Health::new(shards.to_vec()).unwrap();
@@ -71,7 +73,7 @@ pub fn assert_rejected(
             scope.spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(limit)).unwrap();
-                GatewayTransport {
+                let result = GatewayTransport {
                     session: &mut session,
                     shared,
                     health,
@@ -81,8 +83,19 @@ pub fn assert_rejected(
                     allocate: || panic!("被拦截的请求分配了命令身份"),
                     authorize: |_: &PreparedPlace| panic!("被拦截的请求申请了资金授权"),
                 }
-                .serve(&mut socket)
-                .unwrap();
+                .serve(&mut socket);
+                if expect_drain_failure {
+                    // 屏障已入队时回复端随分片退出，尚未入队时入口直接报告关闭或失败。
+                    assert!(matches!(
+                        result,
+                        Err(GatewayTransportError::Gateway(
+                            GatewayError::Drain
+                                | GatewayError::Ingress(ShardError::Closed | ShardError::Failed)
+                        ))
+                    ));
+                } else {
+                    result.unwrap();
+                }
             });
             let on_reply = &on_reply;
             scope.spawn(move || {

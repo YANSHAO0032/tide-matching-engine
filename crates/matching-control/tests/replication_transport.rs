@@ -1273,7 +1273,9 @@ fn real_lease_revocation_prevents_primary_commit_after_standby_ack() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::scope(|scope| {
+        let (start_second, wait_for_second) = std::sync::mpsc::sync_channel(1);
         let server = scope.spawn(|| {
+            let wait_for_second = wait_for_second;
             let (socket, _) = listener.accept().unwrap();
             let mut stream = matching_control::TlsReplicaStream::accept(
                 socket,
@@ -1292,6 +1294,8 @@ fn real_lease_revocation_prevents_primary_commit_after_standby_ack() {
                 Duration::from_secs(5),
             )
             .unwrap();
+            // 主线程先验证空闲期续租，第二批的读取期限从允许发送该批时起算。
+            wait_for_second.recv().unwrap();
             matching_control::receive_authenticated_replication_batch(
                 &mut stream,
                 &log,
@@ -1353,6 +1357,7 @@ fn real_lease_revocation_prevents_primary_commit_after_standby_ack() {
         std::thread::sleep(Duration::from_secs(4));
         assert!(health.ready());
         assert!(log.acquire(2).is_err());
+        start_second.send(()).unwrap();
         let pending = scope.spawn(move || {
             let result = primary.append_at(&make(2), std::time::Instant::now());
             (primary, result)

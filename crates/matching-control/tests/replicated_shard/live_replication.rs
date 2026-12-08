@@ -342,6 +342,7 @@ fn authenticated_partial_commit_blocks_ingress_and_catches_up_in_same_epoch() {
                 market,
                 std::slice::from_ref(&gateway_shard),
                 &[(1, 42, 5004)],
+                false,
                 || confirmed.send(()).unwrap(),
             )
         });

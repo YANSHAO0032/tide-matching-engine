@@ -212,6 +212,14 @@ mod tests {
     }
 
     impl DurableAppender for ControlledReplica {
+        fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
+            Some(matching_persistence::PrimaryWriteFence::new(
+                237,
+                37,
+                7,
+                || Ok(()),
+            ))
+        }
         fn would_rotate(&self, _: &WalRecord) -> io::Result<bool> {
             Ok(false)
         }
@@ -294,6 +302,189 @@ mod tests {
     fn blocked_tail_holds_queued_mutation_barrier_and_shutdown_until_prefix_applied() {
         for partial_on_sync in [false, true] {
             exercise_blocked_batch(partial_on_sync);
+        }
+    }
+
+    #[test]
+    fn owner_loss_rejects_ingress_and_already_queued_mutation_before_wal() {
+        let wait = Duration::from_secs(5);
+        let owner = Arc::new(AtomicBool::new(true));
+        let append_count = Arc::new(AtomicU64::new(0));
+        let appender = OwnerProbe {
+            owner: owner.clone(),
+            append_count: append_count.clone(),
+            ack: None,
+        };
+        let mut batcher = DurableBatcher::new_with_config(
+            appender,
+            DurabilityConfig {
+                profile: Profile::Production,
+                mode: DurabilityMode::GroupCommit {
+                    max_batch: 1,
+                    max_delay_micros: 100,
+                },
+                replication: ReplicationMode::StandbyDurable,
+                crash_recovery_required: true,
+                ha_enabled: true,
+                allow_data_loss_on_failover: false,
+            },
+            7,
+        )
+        .unwrap();
+        batcher.set_standby_available(true);
+        let place = PlaceSupportConfig::empty_for_migration(
+            matching_risk::RiskKeySet::new(1, []).unwrap(),
+            crate::PlaceLimits {
+                active_orders: 4,
+                terminal_history: 4,
+                client_id_bytes: 8,
+            },
+        )
+        .unwrap();
+        let mut shard = Shard::start_inner(
+            ShardId(38),
+            ClusterId(238),
+            RouteTable::new([]).unwrap(),
+            vec![],
+            ShardConfig::default(),
+            Some(ReservationRegistry::new([]).unwrap()),
+            (
+                LogicalTime::new(0),
+                IdempotencyConfig::default(),
+                7,
+                8,
+                Some(place),
+                Some(LocalDurableCommit {
+                    pending_replication: None,
+                    event_hasher: None,
+                    batcher: batcher.into_boxed(),
+                    epoch: 7,
+                    group: Some((1, 100)),
+                    _wal_lease: None,
+                }),
+            ),
+        )
+        .unwrap();
+        let handle = shard.handle();
+        let health = crate::Health::new(vec![handle.clone()]).unwrap();
+        for dependency in [
+            crate::HealthDependency::Recovery,
+            crate::HealthDependency::Persistence,
+            crate::HealthDependency::Control,
+        ] {
+            health.set_healthy(dependency, true);
+        }
+        assert!(health.ready());
+        let mut kill = command(19);
+        let parent = CommandId(17);
+        kill.user_id = None;
+        kill.command_id = crate::ControlCoordinator::derive_shard_kill_id(
+            ClusterId(238),
+            ShardId(38),
+            parent,
+            false,
+        );
+        kill.payload = Command::ShardKillSwitch(matching_domain::ShardKillSwitch {
+            target_shard_id: ShardId(38),
+            parent_command_id: parent,
+            expected_primary_epoch: 7,
+            active: false,
+            cancel_all: false,
+        });
+        // 此复制分片没有本机主节点租约。写权有效时可执行分片开关，重复请求命中幂等结果。
+        let first = admitted(|| handle.submit_command(kill.clone()))
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.seq, 1);
+        assert!(!first.deduplicated);
+        assert!(
+            admitted(|| handle.submit_command(kill.clone()))
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap()
+                .deduplicated
+        );
+        let (entered, blocked) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        handle.block_for_test(entered, resume).unwrap();
+        blocked.recv_timeout(wait).unwrap();
+        let queued = admitted(|| handle.submit_command(command(1)));
+        let duplicate = admitted(|| handle.submit_command(kill.clone()));
+        owner.store(false, Ordering::Release);
+        release.send(()).unwrap();
+        assert_eq!(
+            queued.recv_timeout(wait).unwrap().unwrap_err(),
+            FormalError::Rejected(RejectReason::StalePrimaryEpoch)
+        );
+        assert_eq!(
+            duplicate.recv_timeout(wait).unwrap().unwrap_err(),
+            FormalError::Rejected(RejectReason::StalePrimaryEpoch)
+        );
+        assert!(matches!(
+            handle.submit_command(command(2)),
+            Err(ShardError::StalePrimaryEpoch)
+        ));
+        assert_eq!(
+            health.check_admission(),
+            Err(RejectReason::StalePrimaryEpoch)
+        );
+        assert_eq!(append_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            admitted(|| handle.barrier(7)).recv_timeout(wait).unwrap(),
+            (7, 1)
+        );
+        shard.shutdown(wait).unwrap();
+    }
+
+    /// 入口和出队检查读取同一可撤销写权，复制健康报告始终保持就绪。
+    struct OwnerProbe {
+        /// 测试权威当前是否仍承认纪元 7。
+        owner: Arc<AtomicBool>,
+        /// 统计实际进入 WAL 追加接口的记录数。
+        append_count: Arc<AtomicU64>,
+        /// 仅限此前追加的单条记录，供同步后取走确认。
+        ack: Option<ReplicaDurableAck>,
+    }
+
+    impl DurableAppender for OwnerProbe {
+        fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
+            let owner = self.owner.clone();
+            Some(matching_persistence::PrimaryWriteFence::new(
+                238,
+                38,
+                7,
+                move || {
+                    if owner.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                    }
+                },
+            ))
+        }
+        fn would_rotate(&self, _: &WalRecord) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn take_replica_ack(&mut self) -> Option<ReplicaDurableAck> {
+            self.ack.take()
+        }
+        fn append(&mut self, record: &WalRecord) -> io::Result<()> {
+            self.ack = Some(ReplicaDurableAck {
+                cluster_id: record.cluster_id,
+                shard_id: record.shard_id,
+                epoch: record.epoch,
+                first_seq: record.shard_seq,
+                through_seq: record.shard_seq,
+            });
+            self.append_count.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn replication_ready(&self) -> Option<bool> {
+            Some(true)
         }
     }
 

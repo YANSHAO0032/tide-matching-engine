@@ -17,8 +17,8 @@ pub struct ReplayCheckpoint {
 
 /// 由可信外围协调接任的权威前缀、业务重放和认证复制。
 ///
-/// 实现须验证快照、租约与备节点，且完成重放验证后才能恢复复制；
-/// 返回的写入器必须持有传入的本地 WAL 和清单写者。
+/// 实现须验证权威前缀、写权及备节点；若使用快照，还须验证快照来源。
+/// 验证重放结果后才能恢复复制。返回的写入器须保留本地 WAL 与清单写者，并向分片提供写权凭据。
 pub trait ReplicatedRecoveryCoordinator {
     /// 保留本地持久写者的认证复制写入器。
     type Appender: matching_persistence::DurableAppender + Send + 'static;
@@ -40,7 +40,7 @@ pub trait ReplicatedRecoveryCoordinator {
             matching_orderbook::QueuePriorityPolicy,
         )],
     ) -> io::Result<SnapshotRecoveryRecords>;
-    /// 在修复 WAL 和开放备节点前比对重放镜像及事件边界。
+    /// 核验重放镜像及有序事件。认证恢复可以先补齐落后的本地前缀，但裁去超前尾部和恢复备机复制都须等此检查通过。
     fn verify_replay(&mut self, replay: &SnapshotReplayResult) -> io::Result<()>;
     /// 重放核验后协调本地 WAL；默认只接受与权威水位完全一致的本地前缀。
     fn reconcile_local(

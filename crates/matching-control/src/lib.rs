@@ -4,6 +4,8 @@ mod cross_control;
 mod cursor;
 mod etcd;
 mod fenced_log;
+mod promotion;
+mod replacement_wal;
 mod replica_tls;
 mod replicated_appender;
 mod replication;
@@ -22,6 +24,8 @@ pub use cursor::{
 pub use etcd::{EtcdClient, KvVersion};
 /// 原子写权与跨主机连续持久日志。
 pub use fenced_log::{DigestCheckpoint, FencedLog, FencedLogWriter, ReplicaWriterIdentity};
+/// 由备机发起的人工晋升及其写权状态。
+pub use promotion::{ManualPromotion, PromotionConfig, PromotionRole};
 /// 完成双向 TLS 与固定证书校验的复制连接。
 pub use replica_tls::{TlsReplicaStream, replica_client_config, replica_server_config};
 /// 本地同步后通过外围线程等待备节点确认的写入器。

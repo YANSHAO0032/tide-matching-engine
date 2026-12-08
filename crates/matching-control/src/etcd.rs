@@ -30,8 +30,10 @@ pub struct EtcdClient {
     agent: ureq::Agent,
     /// 首次响应绑定的 etcd 集群身份。
     cluster: Arc<Mutex<Option<u64>>>,
-    /// 每次操作共享的总超时。
+    /// 单次读写请求可用的总时长，包含该请求的端点探测或切换。
     timeout: Duration,
+    /// 多次请求共用的绝对期限，仅在临时控制存储视图上设置。
+    deadline: Option<Instant>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -116,15 +118,21 @@ impl EtcdClient {
         Ok(values)
     }
 
-    /// 保留同一集群身份与连接池，将单次操作限制在剩余期限内。
+    /// 复用同一集群身份与连接池，让后续请求共用给定截止时刻。嵌套调用取较早的期限。
     pub(crate) fn constrained_by(&self, deadline: Instant) -> io::Result<Self> {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|value| !value.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "控制存储操作期限已过"))?;
         let mut client = self.clone();
-        client.timeout = client.timeout.min(left);
+        let deadline = self.deadline.map_or(deadline, |prior| deadline.min(prior));
+        remaining(deadline, 1)?;
+        client.deadline = Some(deadline);
         Ok(client)
+    }
+
+    /// 为当前请求取网络超时与整个恢复阶段剩余期限中的较早者。
+    fn rpc_deadline(&self) -> io::Result<Instant> {
+        let limit = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| invalid("超时时间越界"))?;
+        Ok(self.deadline.map_or(limit, |end| end.min(limit)))
     }
 
     /// 创建有界客户端；明文只允许显式开启的 IPv4 回环测试端点。
@@ -169,6 +177,7 @@ impl EtcdClient {
                 .build(),
             cluster: Arc::new(Mutex::new(None)),
             timeout,
+            deadline: None,
         };
         // 核验所有当前可用端点属于同一集群，不可用端点稍后重新检查。
         let mut available = false;
@@ -400,9 +409,7 @@ impl EtcdClient {
     /// 只读操作在单个端点不可用时尝试其他端点。
     fn read_rpc(&self, path: &str, body: &Value) -> io::Result<Value> {
         let mut last = None;
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .ok_or_else(|| invalid("超时时间越界"))?;
+        let deadline = self.rpc_deadline()?;
         for (index, endpoint) in self.endpoints.iter().enumerate() {
             let budget = remaining(deadline, self.endpoints.len() - index)?;
             match self.post_one(endpoint, path, body, budget) {
@@ -425,9 +432,7 @@ impl EtcdClient {
     fn write_rpc(&self, path: &str, body: &Value) -> io::Result<Value> {
         let probe = json!({"key": STANDARD.encode([0_u8])});
         let mut last = None;
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .ok_or_else(|| invalid("超时时间越界"))?;
+        let deadline = self.rpc_deadline()?;
         for (index, endpoint) in self.endpoints.iter().enumerate() {
             let budget = remaining(deadline, self.endpoints.len() - index + 1)?;
             match self.post_one(endpoint, "v3/kv/range", &probe, budget) {
@@ -578,6 +583,11 @@ mod tests {
         assert!(constrained.get(b"key").is_err());
         assert!(started.elapsed() < Duration::from_millis(500));
         server.join().unwrap();
+        // 服务端退出时共享期限已过，复用客户端发起第二笔读取时立即超时。
+        assert_eq!(
+            constrained.get(b"next").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     #[test]

@@ -148,8 +148,8 @@ impl GatewaySession {
     pub(crate) fn authenticated_user(&self) -> UserId {
         self.user
     }
-    /// 在独立部署的初始全局纪元登记意图。启用跨分片控制的调用方使用
-    /// [`Self::prepare_wire_for_shard`] 在授权前读取用户与全局控制状态。
+    /// 在独立部署的初始全局纪元登记意图。需要校验复制写权或控制栅栏时，
+    /// 使用 [`Self::prepare_wire_for_shard`] 在分配身份前核验目标分片。
     pub fn prepare_wire_durable(
         &mut self,
         bytes: &[u8],
@@ -169,7 +169,7 @@ impl GatewaySession {
         )
     }
 
-    /// 通过目标分片的可信准入权威核对认证用户，将当前纪元与新意图一同持久保存。
+    /// 对复制分片先核验主写权，再读取认证用户的控制准入状态；新意图保存本次读取的全局控制纪元。
     /// `frame` 依次提供完整请求字节与最大帧长度；权威不可用时不调用身份分配器。
     pub fn prepare_wire_for_shard(
         &mut self,
@@ -180,6 +180,9 @@ impl GatewaySession {
         now: u64,
         allocate: impl FnOnce() -> Result<(CommandId, matching_domain::OrderId), GatewayError>,
     ) -> Result<(u64, PreparedPlace), GatewayError> {
+        shard
+            .verify_primary_write()
+            .map_err(GatewayError::Ingress)?;
         let status = shard
             .admission_status(self.user)
             .map_err(GatewayError::Ingress)?;
@@ -450,7 +453,8 @@ impl GatewaySession {
         self.entries.push(prepared.clone());
         Ok(prepared)
     }
-    /// 以已绑定身份和风险令牌向唯一目标分片有界提交；成功入队不表示执行成功。
+    /// 入队前重新核验目标复制分片的主写权，以及认证用户与持久意图的控制纪元。
+    /// 使用已绑定的身份和预留令牌向目标分片投递，执行结果由返回的接收端交付。
     pub fn submit_place(
         &mut self,
         prepared: &PreparedPlace,
@@ -460,6 +464,9 @@ impl GatewaySession {
         now: u64,
         shard: &crate::ShardHandle,
     ) -> Result<Receiver<Result<crate::FormalExecution, crate::FormalError>>, GatewayError> {
+        shard
+            .verify_primary_write()
+            .map_err(GatewayError::Ingress)?;
         let status = shard
             .admission_status(self.user)
             .map_err(GatewayError::Ingress)?;

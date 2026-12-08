@@ -208,6 +208,8 @@ pub enum ShardError {
     Closed,
     /// 备节点尚未恢复连续持久确认，暂停业务变更。
     ReplicationUnavailable,
+    /// 当前复制写者的纪元、证书与租约未通过权威核验。
+    StalePrimaryEpoch,
     /// 未能读取权威控制状态。
     ControlUnavailable,
     /// 截止时间已到。
@@ -223,6 +225,7 @@ impl ShardError {
     pub fn ingress_reason(&self) -> Option<RejectReason> {
         match self {
             Self::Busy => Some(RejectReason::EngineBusy),
+            Self::StalePrimaryEpoch => Some(RejectReason::StalePrimaryEpoch),
             Self::ReplicationUnavailable => Some(RejectReason::ReplicationUnavailable),
             Self::Closed
             | Self::Timeout
@@ -556,8 +559,10 @@ impl Default for ShardConfig {
 pub struct Shard {
     /// 工作线程是否从路由暂停状态启动。
     route_gated_at_start: bool,
-    /// 启动配置中的分片主节点纪元，协调控制在执行前另行核对实际写权。
+    /// 本次分片启动使用的主节点纪元，供复制写权核验和控制命令的预期纪元比对。
     primary_epoch: u64,
+    /// 复制分片的只读写权凭据，用于核验准入时刻的租约及证书绑定。
+    primary_fence: Option<matching_persistence::PrimaryWriteFence>,
     /// 当前分片是否要求备节点持久提交。
     replicated: bool,
     /// 工作线程最近确认的路由准入状态。
@@ -607,8 +612,8 @@ pub struct Shard {
 impl Shard {
     /// 在可信外围协调下重放分片并恢复备节点持久续写。
     ///
-    /// 恢复期间独占 WAL 和清单；协调器须验证快照、权威前缀、写权与备节点，
-    /// 并在重放完成后确认复制。分片启动时保持暂停，由路由协调器核验权威后开放准入；完整 HA 接任还需要有效写权与已认证的持久前缀。
+    /// 恢复期间独占本地 WAL 目录与清单。协调器核对持久前缀并验证重放结果，完成本地尾部协调后确认备机恢复复制。
+    /// 分片启动时再次核验写权并保持路由暂停，开放交易前还需完成发布恢复和路由核验。
     pub fn recover_replicated_group_with_genesis<C: crate::ReplicatedRecoveryCoordinator>(
         wal: impl AsRef<std::path::Path>,
         manifest: impl AsRef<std::path::Path>,
@@ -755,7 +760,7 @@ impl Shard {
 
     /// 从空状态启动要求备节点持久确认的正式命令分片。
     ///
-    /// 工厂由可信外围提供，必须保留传入的本地 WAL 写入器，并实现认证复制与写权事务。
+    /// 可信工厂须保留传入的本地 WAL 写入器，提供认证复制、写权事务及与本次分片身份匹配的写权凭据。
     /// 此入口从空状态启动，由路由协调器开放准入。失联后，可重连写入器继续提交同纪元的本地尾部；
     /// 固定连接写入器停止分片，已存在的持久状态由恢复入口接任。
     pub fn start_replicated_group_place_support<P, A, F>(
@@ -1036,6 +1041,15 @@ impl Shard {
         epoch: u64,
         mutation: Mutation,
     ) -> Result<Receiver<Result<Execution, RejectReason>>, ShardError> {
+        if let Some(fence) = &self.primary_fence {
+            fence
+                .verify(
+                    self.cluster_id.get(),
+                    self.shard_id.get(),
+                    self.primary_epoch,
+                )
+                .map_err(|_| ShardError::StalePrimaryEpoch)?;
+        }
         let (tx, rx) = sync_channel(1);
         self.push(
             Message::Mutation(
@@ -1065,6 +1079,7 @@ impl Shard {
     pub fn handle(&self) -> ShardHandle {
         ShardHandle {
             replicated: self.replicated,
+            primary_fence: self.primary_fence.clone(),
             primary_epoch: self.primary_epoch,
             route_gated_at_start: self.route_gated_at_start,
             route_ready: Arc::clone(&self.route_ready),
@@ -1860,6 +1875,18 @@ impl Shard {
         let replicated = durable
             .as_ref()
             .is_some_and(|gate| gate.batcher.appender().replication_ready().is_some());
+        let primary_fence = if replicated {
+            let fence = durable
+                .as_ref()
+                .and_then(|gate| gate.batcher.appender().primary_write_fence())
+                .ok_or(ShardError::InvalidConfig)?;
+            fence
+                .verify(cluster.get(), shard.get(), primary_epoch)
+                .map_err(|_| ShardError::StalePrimaryEpoch)?;
+            Some(fence)
+        } else {
+            None
+        };
         let (producer, mut consumer) = bounded_queue_with_read_lane(
             IngressLimits {
                 capacity: config.capacity,
@@ -2543,6 +2570,7 @@ impl Shard {
         Ok(Self {
             primary_epoch,
             replicated,
+            primary_fence,
             route_gated_at_start: start_route_paused,
             route_ready,
             durable_formal,
@@ -3084,7 +3112,6 @@ impl FormalBatchCandidate {
                 registry: &mut self.registry,
                 place: &mut self.place,
                 dedup: &mut self.fence.dedup,
-                require_lease: true,
             };
             return if cross_fence::coordinated(&command.payload) {
                 cross_fence::execute(context, &mut self.fence.epochs, command)
@@ -3279,38 +3306,37 @@ fn execute_formal_group(
                 break;
             }
             let replay = replicated.then(|| command.clone());
-            let result = candidate
-                .check_live_admission(&command, admitted)
-                .and_then(|()| match record {
-                    None => candidate.reject_uncodable(&command, context.routes),
-                    Some(mut record) => {
-                        let command_id = command.command_id;
-                        let match_started =
-                            matches!(&command.payload, Command::PlaceLimit(_)).then(Instant::now);
-                        let planned = cross_fence::verify_owner(
-                            &command.payload,
-                            gate,
-                            candidate.place.as_ref(),
-                            (context.cluster, context.shard),
-                        )
-                        .and_then(|()| candidate.stage(command, context.routes));
-                        if let (Some(metrics), Some(started)) = (context.metrics, match_started) {
-                            metrics.observe_match(started.elapsed());
-                        }
-                        if let Ok(result) = &planned
-                            && !result.deduplicated
-                        {
-                            record.shard_seq = result.seq;
-                            wal_or_halt(
-                                gate.batcher.append_at(&record, batch_started),
-                                DiagnosticKind::WalAppend,
-                                Some(command_id),
-                                Some(result.seq),
-                            );
-                        }
-                        planned
+            let result = cross_fence::verify_owner(
+                &command.payload,
+                gate,
+                candidate.place.as_ref(),
+                (context.cluster, context.shard),
+            )
+            .and_then(|()| candidate.check_live_admission(&command, admitted))
+            .and_then(|()| match record {
+                None => candidate.reject_uncodable(&command, context.routes),
+                Some(mut record) => {
+                    let command_id = command.command_id;
+                    let match_started =
+                        matches!(&command.payload, Command::PlaceLimit(_)).then(Instant::now);
+                    let planned = candidate.stage(command, context.routes);
+                    if let (Some(metrics), Some(started)) = (context.metrics, match_started) {
+                        metrics.observe_match(started.elapsed());
                     }
-                });
+                    if let Ok(result) = &planned
+                        && !result.deduplicated
+                    {
+                        record.shard_seq = result.seq;
+                        wal_or_halt(
+                            gate.batcher.append_at(&record, batch_started),
+                            DiagnosticKind::WalAppend,
+                            Some(command_id),
+                            Some(result.seq),
+                        );
+                    }
+                    planned
+                }
+            });
             let command = if result.as_ref().is_ok_and(|r| !r.deduplicated) {
                 replay
             } else {
@@ -3907,7 +3933,7 @@ fn execute_fee_schedule_update(
 struct ShardKillContext<'a> {
     /// 当前分片的集群与分片身份。
     identity: FormalIdentity,
-    /// 当前执行上下文持有的主节点纪元。
+    /// 实时执行时为分片当前写者纪元，重放时为当前 WAL 记录的纪元。
     epoch: u64,
     /// 为通过前置检查的变更分配分片序号。
     seq: &'a mut Sequencer,
@@ -3917,15 +3943,13 @@ struct ShardKillContext<'a> {
     markets: &'a mut BTreeMap<MarketId, ProductionOrderBook>,
     /// 可选预留登记表及其候选提交位置。
     registry: &'a mut Option<ReservationRegistry>,
-    /// 可选正式下单状态及其租约和身份索引。
+    /// 正式下单状态，保存分片开关与撤单时更新的订单身份索引。
     place: &'a mut Option<PlaceRuntimeState>,
     /// 记录已执行命令结果的有限去重窗口。
     dedup: &'a mut DedupWindow,
-    /// 实时执行时要求校验所持租约；回放使用已验证的持久纪元。
-    require_lease: bool,
 }
 
-/// 校验租约并在同一候选中应用分片开关及可选撤单。
+/// 按已经核验的纪元在同一候选中应用分片开关及可选撤单，重放也使用此路径。
 fn execute_shard_kill(
     context: ShardKillContext<'_>,
     command: CommandEnvelope,
@@ -3939,7 +3963,6 @@ fn execute_shard_kill(
         registry,
         place,
         dedup,
-        require_lease,
     } = context;
     let Command::ShardKillSwitch(input) = &command.payload else {
         return Err(FormalError::Rejected(RejectReason::InvalidOrderCombination));
@@ -3947,15 +3970,7 @@ fn execute_shard_kill(
     let state = place
         .as_ref()
         .ok_or(FormalError::Rejected(RejectReason::StalePrimaryEpoch))?;
-    if input.target_shard_id != identity.shard
-        || input.expected_primary_epoch != epoch
-        || (require_lease
-            && state.config.primary_lease.as_ref().is_none_or(|lease| {
-                lease
-                    .verify(identity.cluster, identity.shard, epoch)
-                    .is_err()
-            }))
-    {
+    if input.target_shard_id != identity.shard || input.expected_primary_epoch != epoch {
         return Err(FormalError::Rejected(RejectReason::StalePrimaryEpoch));
     }
     if command.market_id.is_some()
@@ -5665,8 +5680,10 @@ pub struct ShardObservation {
 pub struct ShardHandle {
     /// 工作线程是否从路由暂停状态启动。
     route_gated_at_start: bool,
-    /// 启动配置中的分片主节点纪元，协调控制在执行前另行核对实际写权。
+    /// 本次分片启动使用的主节点纪元，供复制写权核验和控制命令的预期纪元比对。
     primary_epoch: u64,
+    /// 复制分片的只读写权凭据，用于核验准入时刻的租约及证书绑定。
+    primary_fence: Option<matching_persistence::PrimaryWriteFence>,
     /// 当前分片是否要求备节点持久提交。
     replicated: bool,
     /// 工作线程最近确认的路由准入状态。
@@ -5783,6 +5800,19 @@ impl ShardHandle {
         Arc::ptr_eq(&self.running, &other.running)
     }
 
+    /// 在外围线程向线性一致权威验证本句柄的主写者身份。普通本地分片沿用各自的准入条件。
+    pub fn verify_primary_write(&self) -> Result<(), ShardError> {
+        if let Some(fence) = &self.primary_fence {
+            fence
+                .verify(
+                    self.cluster_id.get(),
+                    self.shard_id.get(),
+                    self.primary_epoch,
+                )
+                .map_err(|_| ShardError::StalePrimaryEpoch)?;
+        }
+        Ok(())
+    }
     /// 检查复制是否暂停业务准入。
     pub fn replication_blocked(&self) -> bool {
         self.metrics.replication_blocked.load(Ordering::Acquire)
@@ -6008,6 +6038,15 @@ impl ShardHandle {
         epoch: u64,
         mutation: Mutation,
     ) -> Result<Receiver<Result<Execution, RejectReason>>, ShardError> {
+        if let Some(fence) = &self.primary_fence {
+            fence
+                .verify(
+                    self.cluster_id.get(),
+                    self.shard_id.get(),
+                    self.primary_epoch,
+                )
+                .map_err(|_| ShardError::StalePrimaryEpoch)?;
+        }
         let (tx, rx) = sync_channel(1);
         self.push(
             Message::Mutation(
@@ -6021,7 +6060,7 @@ impl ShardHandle {
         )?;
         Ok(rx)
     }
-    /// 下单须通过控制准入。用户控制栅栏期间仍可提交单笔撤单；复制受阻时所有新变更均被拒绝。
+    /// 复制受阻时拒绝所有新变更，其余情况下先核验复制分片主写权。下单还需通过控制准入，用户控制栅栏期间仍可提交单笔撤单。
     /// 跨分片控制子命令由协调器派发。
     pub fn submit_command(
         &self,
@@ -6030,6 +6069,7 @@ impl ShardHandle {
         if self.replication_blocked() {
             return Err(ShardError::ReplicationUnavailable);
         }
+        self.verify_primary_write()?;
         let coordinator_only = match &command.payload {
             Command::ApplyGlobalControlFenceShard(_) => true,
             Command::ApplyUserControlFenceShard(fence) => {
@@ -6086,6 +6126,7 @@ impl ShardHandle {
         namespace: &str,
         command: CommandEnvelope,
     ) -> Result<Receiver<Result<FormalExecution, FormalError>>, ShardError> {
+        self.verify_primary_write()?;
         if !self.durable_formal
             || self.control_namespace().as_deref() != Some(namespace)
             || !matches!(
@@ -9303,12 +9344,12 @@ fn replay_snapshot_records_inner(
             let mut result = match &command.payload {
                 payload if cross_fence::coordinated(payload) => {
                     let window = image.dedup.as_mut().ok_or_else(|| std::io::Error::other("缺少控制命令去重窗口"))?;
-                    cross_fence::execute(ShardKillContext { identity, epoch: image.primary_epoch, seq: &mut seq, clock: &clock, markets: &mut image.markets, registry: &mut image.registry, place: &mut image.place, dedup: window, require_lease: false }, &mut image.user_epochs, command)
+                    cross_fence::execute(ShardKillContext { identity, epoch: image.primary_epoch, seq: &mut seq, clock: &clock, markets: &mut image.markets, registry: &mut image.registry, place: &mut image.place, dedup: window }, &mut image.user_epochs, command)
                 }
                 Command::ApplyGlobalControlFenceShard(_) => return Err(std::io::Error::other("无效的全局控制载荷")),
                 Command::ShardKillSwitch(_) => {
                     let window = image.dedup.as_mut().ok_or_else(|| std::io::Error::other("缺少重放去重窗口"))?;
-                    execute_shard_kill(ShardKillContext { identity, epoch: image.primary_epoch, seq: &mut seq, clock: &clock, markets: &mut image.markets, registry: &mut image.registry, place: &mut image.place, dedup: window, require_lease: false }, command)
+                    execute_shard_kill(ShardKillContext { identity, epoch: image.primary_epoch, seq: &mut seq, clock: &clock, markets: &mut image.markets, registry: &mut image.registry, place: &mut image.place, dedup: window }, command)
                 }
                 Command::UpdateFeeSchedule(_) => {
                     let window = image.dedup.as_mut().ok_or_else(|| std::io::Error::other("缺少重放去重窗口"))?;

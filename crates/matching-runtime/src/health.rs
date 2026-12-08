@@ -34,7 +34,7 @@ pub struct Health {
     healthy: AtomicU8,
     /// 串行化外围依赖更新与网关的最终准入检查、入队。分片复制状态由单写者独立发布。
     admission: std::sync::Mutex<()>,
-    /// 当前角色是否要求每个分片持有经过校验的主节点租约。
+    /// 主节点模式为本地持久分片额外检查本机租约；复制分片在每次准入预检时均核验写权。
     require_primary: bool,
     /// 显式配置且数量受限的行情构建器观测。
     feeds: Vec<std::sync::Arc<crate::FeedTelemetry>>,
@@ -138,21 +138,20 @@ impl Health {
         Ok(self)
     }
 
-    /// 创建需要本地持久写入与有效主节点租约的健康检查。
-    ///
-    /// 租约由分片持有并在启动时校验身份；此接口不提供跨主机租约。
+    /// 创建主节点健康检查。对复制分片核验认证写权，对本地持久分片检查启动时验证过的租约是否仍被持有。
     pub fn new_primary(shards: Vec<crate::ShardHandle>) -> Result<Self, &'static str> {
         let mut health = Self::new(shards)?;
         if health.shards.iter().any(|shard| {
             let state = shard.observation();
             state.wal_append.is_none()
-                || !state.primary_lease_held
+                || (state.replication_lag.is_none() && !state.primary_lease_held)
+                || shard.verify_primary_write().is_err()
                 || !state.thread_running
                 || !state.ingress_open
                 || !state.route_ready
                 || state.failed
         }) {
-            return Err("主节点要求运行中的持久分片及有效本机租约");
+            return Err("主节点要求运行中的持久分片及有效写权");
         }
         health.require_primary = true;
         Ok(health)
@@ -189,7 +188,7 @@ impl Health {
             .admission
             .lock()
             .map_err(|_| RejectReason::EngineBusy)?;
-        self.check_admission()?;
+        self.check_local_admission()?;
         Ok(enqueue())
     }
 
@@ -225,8 +224,19 @@ impl Health {
         self.check_admission().is_ok()
     }
 
-    /// 检查全部受监测分片。观察到复制阻塞时返回该次准入的 5004，其余未就绪条件返回 5002。
+    /// 检查所有分片的本地就绪状态，再核验各复制分片的写权。网关在共享锁外调用此方法。
     pub(crate) fn check_admission(&self) -> Result<(), RejectReason> {
+        self.check_local_admission()?;
+        for shard in &self.shards {
+            shard
+                .verify_primary_write()
+                .map_err(|_| RejectReason::StalePrimaryEpoch)?;
+        }
+        Ok(())
+    }
+
+    /// 只读取本地状态，供准入预检和锁内入队复查共用。复制受阻返回 5004，其余未就绪状态返回 5002。
+    fn check_local_admission(&self) -> Result<(), RejectReason> {
         let mut ready = !self.admission.is_poisoned() && self.healthy.load(Ordering::Acquire) == 7;
         for shard in &self.shards {
             let state = shard.observation();
@@ -238,7 +248,9 @@ impl Health {
                 && state.ingress_open
                 && state.route_ready
                 && !state.shard_halted
-                && (!self.require_primary || state.primary_lease_held);
+                && (!self.require_primary
+                    || state.replication_lag.is_some()
+                    || state.primary_lease_held);
         }
         ready.then_some(()).ok_or(RejectReason::EngineBusy)
     }

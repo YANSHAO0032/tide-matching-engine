@@ -130,6 +130,14 @@ fn digest_checkpoint_failure_disconnects_reply_before_candidate_is_installed() {
                 through_seq: r.shard_seq,
             })
         }
+        fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
+            Some(matching_persistence::PrimaryWriteFence::new(
+                968,
+                82,
+                1,
+                || Ok(()),
+            ))
+        }
         fn replication_ready(&self) -> Option<bool> {
             Some(true)
         }
@@ -211,6 +219,8 @@ fn replicated_start_waits_for_route_and_fails_closed_when_replica_unready() {
         atomic::{AtomicBool, Ordering},
     };
     struct FakeReplica {
+        /// 本次启动或接任已取得的写者纪元。
+        epoch: u64,
         /// 负责实际本地 WAL 写入的持久化组件。
         local: RegisteredAppender<FileManifestStorage>,
         /// 控制模拟复制链是否就绪。
@@ -238,6 +248,14 @@ fn replicated_start_waits_for_route_and_fails_closed_when_replica_unready() {
                 first_seq: record.shard_seq,
                 through_seq: record.shard_seq,
             })
+        }
+        fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
+            Some(matching_persistence::PrimaryWriteFence::new(
+                969,
+                82,
+                self.epoch,
+                || Ok(()),
+            ))
         }
         fn replication_ready(&self) -> Option<bool> {
             Some(self.ready.load(Ordering::SeqCst))
@@ -271,6 +289,7 @@ fn replicated_start_waits_for_route_and_fails_closed_when_replica_unready() {
         ((dir.0.join("wal"), dir.0.join("manifest")), (1, 1_000)),
         |local| {
             Ok(FakeReplica {
+                epoch: 1,
                 local,
                 ready: adapter_ready,
                 pending: None,
@@ -395,6 +414,7 @@ fn replicated_start_waits_for_route_and_fails_closed_when_replica_unready() {
                 return Err(std::io::Error::other("恢复基线不一致"));
             }
             Ok(FakeReplica {
+                epoch: 2,
                 local,
                 ready: self.ready,
                 pending: None,

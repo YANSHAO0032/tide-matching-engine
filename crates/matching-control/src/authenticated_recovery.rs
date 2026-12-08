@@ -13,8 +13,9 @@ use std::{
 
 /// 在指定可信状态和事件摘要下协调权威前缀、业务重放及认证复制。
 ///
-/// 当前只接受完整创世 WAL；可信摘要由外围提供或从权威检查点读取。
-/// 本地落后时核验并补齐权威前缀；本地超前时在重放验证后协调尾部。
+/// 使用完整创世 WAL。主节点重启时从现有备机取得持久前缀，按需要补齐本地日志，
+/// 或在重放验证后裁去本地超前的尾部。人工晋升以原备机的持久水位为准，替换备机
+/// 必须逐条匹配该前缀，重放还须核对原备机同水位的独立影子状态与累计事件摘要。
 /// 本类型不负责选主或路由租约。
 pub struct AuthenticatedRecovery {
     /// 与本次接任绑定的权威写者。
@@ -37,10 +38,12 @@ pub struct AuthenticatedRecovery {
     max_state_bytes: usize,
     /// 单个复制帧的容量上限。
     max_frame: usize,
-    /// 单阶段外围操作的总期限。
+    /// 一个恢复阶段的外围请求共用的超时时长，下一阶段重新计算截止时刻。
     timeout: Duration,
     /// 已由备节点和权威日志协调的连续水位。
     baseline: Option<u64>,
+    /// 人工晋升时原备机的持久栅栏纪元，以及独立影子重放得到的末端水位和双摘要。
+    promoted_prefix: Option<(u64, matching_runtime::ReplayCheckpoint)>,
     /// 是否已经核对重放生成的状态及事件。
     replay_verified: bool,
 }
@@ -78,6 +81,7 @@ impl AuthenticatedRecovery {
             max_frame,
             timeout,
             baseline: None,
+            promoted_prefix: None,
             replay_verified: false,
         })
     }
@@ -108,6 +112,15 @@ impl AuthenticatedRecovery {
         connect: impl FnMut(Instant) -> io::Result<TlsReplicaStream> + Send + 'static,
     ) -> Self {
         self.reconnect = Some(Box::new(connect));
+        self
+    }
+    /// 固定本次晋升已采纳的原备机前缀；替换备机只能证明相同的历史。
+    pub(crate) fn with_promoted_prefix(
+        mut self,
+        previous_epoch: u64,
+        shadow: matching_runtime::ReplayCheckpoint,
+    ) -> Self {
+        self.promoted_prefix = Some((previous_epoch, shadow));
         self
     }
     fn deadline(&self) -> io::Result<Instant> {
@@ -146,9 +159,20 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
             ));
         }
         let deadline = self.deadline()?;
-        let baseline =
+        let baseline = if let Some((_, shadow)) = self.promoted_prefix {
+            if manager.state().local_durable_seq != shadow.shard_seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "原备机清单与晋升水位不一致",
+                ));
+            }
             self.writer
-                .reconcile_authenticated_remote_prefix(&mut self.stream, 0, deadline)?;
+                .verify_replacement_replica(&mut self.stream, shadow.shard_seq, deadline)?;
+            shadow.shard_seq
+        } else {
+            self.writer
+                .reconcile_authenticated_remote_prefix(&mut self.stream, 0, deadline)?
+        };
         if self.authority_digest {
             if let Some(checkpoint) = self.writer.load_latest_digest(deadline)? {
                 if checkpoint.shard_seq > baseline {
@@ -199,6 +223,21 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
                 io::ErrorKind::InvalidData,
                 "恢复状态或事件摘要不一致",
             ));
+        }
+        if let Some((previous_epoch, shadow)) = self.promoted_prefix {
+            let digest = replay
+                .image
+                .promotion_source_digest(previous_epoch, self.max_state_bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "晋升末端摘要计算失败"))?;
+            if replay.image.snapshot_seq() != shadow.shard_seq
+                || digest != shadow.state_digest
+                || replay.event_hash != shadow.event_hash
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "晋升末端状态或有序事件摘要不匹配",
+                ));
+            }
         }
         self.writer.verify_bound_lease(self.deadline()?)?;
         self.replay_verified = true;
@@ -256,6 +295,10 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
             baseline,
             deadline,
         )?;
+        if let Some((previous, shadow)) = self.promoted_prefix {
+            self.writer
+                .finish_promotion_source(previous, shadow.shard_seq, deadline)?;
+        }
         self.writer.verify_bound_lease(deadline)?;
         if let Some(connect) = self.reconnect {
             return ReplicatedAppender::new_authenticated_reconnecting(

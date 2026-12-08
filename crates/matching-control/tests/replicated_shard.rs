@@ -1,6 +1,8 @@
 //! 验证正式分片通过认证复制写入双侧真实 WAL。
 #[path = "replicated_shard/live_replication.rs"]
 mod live_replication;
+#[path = "replicated_shard/promotion.rs"]
+mod promotion;
 #[path = "../../matching-runtime/tests/t36_support/tcp.rs"]
 mod tcp;
 use matching_control::{
@@ -209,6 +211,12 @@ fn run_shard_with_replication(
     impl<A: matching_persistence::DurableAppender> matching_persistence::DurableAppender
         for DigestFault<A>
     {
+        fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
+            self.inner.primary_write_fence()
+        }
+        fn verify_control_owner(&mut self, epoch: u64) -> std::io::Result<()> {
+            self.inner.verify_control_owner(epoch)
+        }
         fn would_rotate(&self, r: &matching_persistence::WalRecord) -> std::io::Result<bool> {
             self.inner.would_rotate(r)
         }
@@ -557,8 +565,27 @@ fn run_shard_with_replication(
                 .set("Content-Type", "application/json")
                 .send_string(&format!("{{\"ID\":\"{}\"}}", identity.lease_id))
                 .unwrap();
+            // 在途备机同步仍由测试屏障暂停，旧句柄必须立即观察到 etcd 已撤销写权。
+            assert!(!handle.replication_blocked());
+            assert!(matches!(
+                handle.submit_command(command.clone()),
+                Err(ShardError::StalePrimaryEpoch)
+            ));
+            // 复制健康标志尚未翻转，真实 TCP 网关也须在身份分配与资金授权前返回旧主拒绝码。
+            let gateway_dir = root.join("revoked-gateway");
+            std::fs::create_dir(&gateway_dir).unwrap();
+            tcp::assert_rejected(
+                &gateway_dir,
+                market,
+                std::slice::from_ref(&handle),
+                &[(matching_protocol::TYPE_PLACE, 42, 5005)],
+                true,
+                || release.send(()).unwrap(),
+            );
+            assert_eq!(log.committed().unwrap(), 0);
+        } else {
+            release.send(()).unwrap();
         }
-        release.send(()).unwrap();
         if revoke_during_sync {
             assert!(matches!(
                 receiver.unwrap().recv_timeout(Duration::from_secs(5)),

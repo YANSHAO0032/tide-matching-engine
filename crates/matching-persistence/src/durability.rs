@@ -144,14 +144,64 @@ impl CommitWatermark {
     }
 }
 
+/// 绑定集群、分片和主节点纪元的只读写权凭据。
+/// `check_identity` 在本地比较这三项，`verify` 匹配后再调用权威核验。
+#[derive(Clone)]
+pub struct PrimaryWriteFence {
+    /// 写权所属的集群。
+    cluster_id: u16,
+    /// 写权所属的分片。
+    shard_id: u16,
+    /// 取得租约时绑定的持久纪元。
+    epoch: u64,
+    /// 向权威核对该写者的当前租约和证书绑定。
+    verify_owner: std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+}
+
+impl PrimaryWriteFence {
+    /// 固定要核验的集群、分片及主纪元。
+    pub fn new(
+        cluster_id: u16,
+        shard_id: u16,
+        epoch: u64,
+        verify_owner: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            cluster_id,
+            shard_id,
+            epoch,
+            verify_owner: std::sync::Arc::new(verify_owner),
+        }
+    }
+    /// 仅检查记录属于本凭据，不读取租约；正式写入须另外向权威核验。
+    pub fn check_identity(&self, cluster_id: u16, shard_id: u16, epoch: u64) -> io::Result<()> {
+        if (self.cluster_id, self.shard_id, self.epoch) != (cluster_id, shard_id, epoch) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "主写权身份与集群、分片或纪元不符",
+            ));
+        }
+        Ok(())
+    }
+    /// 比对传入的集群、分片和纪元，再核验当前租约及其证书绑定。
+    pub fn verify(&self, cluster_id: u16, shard_id: u16, epoch: u64) -> io::Result<()> {
+        self.check_identity(cluster_id, shard_id, epoch)?;
+        (self.verify_owner)()
+    }
+}
+
 /// 有序追加与同步接口；`sync` 返回成功前必须完成实际同步。
 pub trait DurableAppender {
-    /// 在控制子命令分配序号前核对当前复制写权。未实现该校验的写入器返回 Unsupported。
-    fn verify_control_owner(&mut self, _epoch: u64) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "写入器未提供复制写权凭据",
-        ))
+    /// 为网关与分片入口提供独立核验写权的凭据。本地持久写入器没有跨主机写权。
+    fn primary_write_fence(&self) -> Option<PrimaryWriteFence> {
+        None
+    }
+    /// 复制分片在每条正式命令分配序号前核验当前写权；认证写入器交给外围复制线程处理。
+    fn verify_control_owner(&mut self, epoch: u64) -> io::Result<()> {
+        let fence = self.primary_write_fence().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "写入器未提供复制写权凭据")
+        })?;
+        fence.verify(fence.cluster_id, fence.shard_id, epoch)
     }
     /// 判断追加下一条记录前是否需要先封闭当前批次。文件写入器检查段边界，复制写入器还检查帧容量。
     fn would_rotate(&self, record: &WalRecord) -> io::Result<bool>;
@@ -214,6 +264,9 @@ pub trait DurableAppender {
 /// 类型擦除后的持久写入器，保留原写入器及其持久状态。
 pub struct BoxedDurableAppender(Box<dyn DurableAppender + Send>);
 impl DurableAppender for BoxedDurableAppender {
+    fn primary_write_fence(&self) -> Option<PrimaryWriteFence> {
+        self.0.primary_write_fence()
+    }
     fn verify_control_owner(&mut self, epoch: u64) -> io::Result<()> {
         self.0.verify_control_owner(epoch)
     }
@@ -860,6 +913,14 @@ pub struct FencedStandbyReplica<A> {
 }
 
 impl<A: DurableAppender> FencedStandbyReplica<A> {
+    /// 依次返回已安装的持久纪元栅栏和备机当前连续持久序号，两者的水位可能不同。
+    /// 栅栏或备机写入路径已停止时，调用方须从持久文件恢复后再申请晋升。
+    pub fn promotion_source(&self) -> io::Result<(crate::ReplicaEpochState, u64)> {
+        if self.halted || self.replica.halted || self.replica.batcher.halted {
+            return Err(io::Error::other("备机状态不确定，须从持久文件重新恢复"));
+        }
+        Ok((self.epochs.state(), self.replica.batcher.committed()))
+    }
     /// 暂停复制并保留已安装栅栏，供调用方重新核验恢复。
     pub fn suspend(&mut self) {
         self.active = false;

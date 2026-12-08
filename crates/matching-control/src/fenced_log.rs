@@ -166,7 +166,106 @@ fn encode_u64(magic: &[u8; 4], value: u64) -> [u8; 16] {
     bytes
 }
 
+/// 尚未开放写入的人工晋升来源，随新主纪元在同一事务中登记。
+pub(crate) struct PromotionClaim {
+    /// 原备机持久栅栏中的旧主纪元。中断重试保留此值，空 WAL 的影子摘要也按此纪元计算。
+    pub(crate) source_epoch: u64,
+    /// 独占原备机时读到的连续持久序号，包含已经同步但旧主可能尚未收到回执的记录。
+    through: u64,
+    /// 申请新写权的候选者证书。中断后沿用原备机重试时须出示相同字节。
+    certificate: Vec<u8>,
+    /// 读取来源键时的 `mod_revision`。键当时不存在时为 `None`，申请事务也要求该键仍不存在。
+    revision: Option<u64>,
+}
+
+impl PromotionClaim {
+    fn key(log: &FencedLog) -> String {
+        format!("{}/promotion-source", log.namespace)
+    }
+    /// 要求来源键自资格核验以来保持原版本或仍然缺失，防止迟到的申请覆盖已变更的资格。
+    fn compare(&self, log: &FencedLog) -> Value {
+        compare_revision(&Self::key(log), self.revision)
+    }
+    /// 将来源记录加入晋升事务，独立于写者租约保存，以便租约失效后续办。
+    pub(crate) fn install(&self, log: &FencedLog, epoch: u64) -> Value {
+        put(&Self::key(log), &self.bytes(epoch), None)
+    }
+    /// 按顺序编码格式标记、接任纪元、来源纪元、连续持久水位和证书，末尾保存 CRC32C。
+    fn bytes(&self, epoch: u64) -> Vec<u8> {
+        let mut bytes = b"FPS1".to_vec();
+        bytes.extend_from_slice(&epoch.to_be_bytes());
+        bytes.extend_from_slice(&self.source_epoch.to_be_bytes());
+        bytes.extend_from_slice(&self.through.to_be_bytes());
+        bytes.extend_from_slice(&self.certificate);
+        bytes.extend_from_slice(&matching_persistence::crc32c(&bytes).to_be_bytes());
+        bytes
+    }
+}
+
 impl FencedLog {
+    /// 从备机持久栅栏验证本次来源。中断的晋升须继续使用相同证书、来源和水位。
+    pub(crate) fn promotion_claim(
+        &self,
+        state: matching_persistence::ReplicaEpochState,
+        through: u64,
+        expected: u64,
+        certificate: &[u8],
+        deadline: std::time::Instant,
+    ) -> io::Result<PromotionClaim> {
+        if (state.cluster_id, state.shard_id) != (self.cluster.get(), self.shard.get())
+            || state.epoch == 0
+            || through < state.durable_seq
+            || expected == 0
+            || certificate.is_empty()
+            || certificate.len() > 16 * 1024
+        {
+            return Err(corrupt("晋升来源身份或水位无效"));
+        }
+        let stored = self
+            .client
+            .constrained_by(deadline)?
+            .get(PromotionClaim::key(self).as_bytes())?;
+        let mut source_epoch = expected;
+        if let Some((_, bytes)) = &stored {
+            if bytes.len() < 33
+                || &bytes[..4] != b"FPS1"
+                || matching_persistence::crc32c(&bytes[..bytes.len() - 4]).to_be_bytes()
+                    != bytes[bytes.len() - 4..]
+            {
+                return Err(corrupt("晋升来源记录损坏"));
+            }
+            let field = |start| -> io::Result<u64> {
+                Ok(u64::from_be_bytes(
+                    bytes[start..start + 8]
+                        .try_into()
+                        .map_err(|_| corrupt("晋升记录字段无效"))?,
+                ))
+            };
+            let generation = field(4)?;
+            let origin = field(12)?;
+            if origin == 0 || generation <= origin || generation > expected {
+                return Err(corrupt("晋升来源纪元无效"));
+            }
+            if generation == expected {
+                if field(20)? != through
+                    || bytes[28..bytes.len() - 4] != *certificate
+                    || state.epoch != origin
+                {
+                    return Err(corrupt("原备机身份与中断的晋升不一致"));
+                }
+                source_epoch = origin;
+            }
+        }
+        if source_epoch == expected && state.epoch != expected {
+            return Err(corrupt("原备机持久任期与预期旧主不一致"));
+        }
+        Ok(PromotionClaim {
+            source_epoch,
+            through,
+            certificate: certificate.to_vec(),
+            revision: stored.map(|(revision, _)| revision),
+        })
+    }
     /// 建立受限命名空间；调用方负责通过访问策略保护该命名空间。
     pub fn new(
         client: EtcdClient,
@@ -364,7 +463,7 @@ impl FencedLog {
     }
     /// 申请写者租约并通过事务持久递增纪元。
     pub fn acquire(&self, ttl_seconds: u64) -> io::Result<FencedLogWriter> {
-        self.acquire_inner(ttl_seconds, None)
+        self.acquire_inner(ttl_seconds, None, None, None)
     }
 
     /// 以原子事务将非空证书绑定到新写者租约。
@@ -373,13 +472,58 @@ impl FencedLog {
         ttl_seconds: u64,
         certificate: &[u8],
     ) -> io::Result<FencedLogWriter> {
-        if certificate.is_empty() || certificate.len() > 16 * 1024 {
+        self.acquire_inner(ttl_seconds, Some(certificate), None, None)
+    }
+
+    /// 根据管理指令指定的旧主纪元申请接任写权。旧租约必须已撤销或到期。
+    ///
+    /// 两个候选者或迟到的重试竞争同一旧纪元时，只有一次事务可以递增纪元。
+    /// 此接口返回证书绑定的日志写者。业务分片的人工接任由 `ManualPromotion` 核验来源备机、重放及摘要。
+    pub fn promote_bound(
+        &self,
+        expected_primary_epoch: u64,
+        ttl_seconds: u64,
+        certificate: &[u8],
+    ) -> io::Result<FencedLogWriter> {
+        if expected_primary_epoch == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "写者证书长度无效",
+                "晋升必须指定已有的主节点纪元",
             ));
         }
-        self.acquire_inner(ttl_seconds, Some(certificate))
+        self.acquire_inner(
+            ttl_seconds,
+            Some(certificate),
+            Some(expected_primary_epoch),
+            None,
+        )
+    }
+
+    /// 在同一事务内分配纪元并登记来源备机。申请写权和随后核验已提交前缀共用传入的截止时刻。
+    pub(crate) fn promote_source_until(
+        &self,
+        expected: u64,
+        ttl: u64,
+        certificate: &[u8],
+        claim: PromotionClaim,
+        deadline: std::time::Instant,
+    ) -> io::Result<FencedLogWriter> {
+        if expected == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "晋升需要有效的旧纪元",
+            ));
+        }
+        let bounded = Self {
+            client: self.client.constrained_by(deadline)?,
+            ..self.clone()
+        };
+        let mut writer =
+            bounded.acquire_inner(ttl, Some(certificate), Some(expected), Some(claim))?;
+        check_deadline(Some(deadline))?;
+        // 此后写者按每个生产请求的期限执行，晋升申请的期限仅用于本次申请。
+        writer.log = self.clone();
+        Ok(writer)
     }
 
     /// 申请租约并根据需要原子登记对端证书。
@@ -387,7 +531,15 @@ impl FencedLog {
         &self,
         ttl_seconds: u64,
         certificate: Option<&[u8]>,
+        expected_epoch: Option<u64>,
+        claim: Option<PromotionClaim>,
     ) -> io::Result<FencedLogWriter> {
+        if certificate.is_some_and(|cert| cert.is_empty() || cert.len() > 16 * 1024) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "写者证书长度无效",
+            ));
+        }
         let lease = self.client.grant_lease(ttl_seconds)?;
         let result = (|| {
             let previous = self.client.get(self.epoch_key().as_bytes())?;
@@ -395,8 +547,14 @@ impl FencedLog {
                 Some((revision, bytes)) => (Some(revision), checked_u64(&bytes, b"FLE1")?),
                 None => (None, 0),
             };
+            if expected_epoch.is_some_and(|expected| expected != old) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "晋升指令中的旧主纪元与持久纪元不符",
+                ));
+            }
             let epoch = old.checked_add(1).ok_or_else(|| corrupt("写者纪元耗尽"))?;
-            let comparisons = vec![
+            let mut comparisons = vec![
                 compare_revision(&self.owner(), None),
                 compare_revision(&self.owner_certificate(), None),
                 compare_revision(&self.epoch_key(), revision),
@@ -405,6 +563,10 @@ impl FencedLog {
                 put(&self.epoch_key(), &encode_u64(b"FLE1", epoch), None),
                 put(&self.owner(), &lease.to_be_bytes(), Some(lease)),
             ];
+            if let Some(claim) = claim {
+                comparisons.push(claim.compare(self));
+                writes.push(claim.install(self, epoch));
+            }
             if let Some(cert) = certificate {
                 writes.push(put(&self.owner_certificate(), cert, Some(lease)));
             }
@@ -635,6 +797,64 @@ impl FencedLog {
 }
 
 impl FencedLogWriter {
+    /// 独占原备机并逐条核对持久历史。已提交部分须与权威记录一致，其余部分须匹配旧纪元已登记的复制意图。
+    /// 全部匹配后按序提交尾部。原备机保留来源任期，供本次晋升中断后再次核验。
+    pub(crate) fn adopt_promotion_source(
+        &mut self,
+        standby: &mut matching_persistence::FencedStandbyReplica<
+            matching_persistence::RegisteredAppender<matching_persistence::FileManifestStorage>,
+        >,
+        previous: u64,
+        through: u64,
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        let floor = standby.activate(previous, |cluster, shard, epoch| {
+            if (cluster, shard, epoch) != (self.log.cluster.get(), self.log.shard.get(), previous) {
+                return Err(corrupt("原备机身份已变化"));
+            }
+            self.verify_bound_lease(deadline)
+        })?;
+        if floor != through {
+            return Err(corrupt("原备机持久水位已变化"));
+        }
+        self.reconcile_records(&standby.fenced_records(0)?, 0, floor, deadline)?;
+        self.verify_bound_lease(deadline)
+    }
+    /// 返回人工晋升时与写权租约绑定的证书，用于观测当前角色。
+    pub(crate) fn promotion_certificate(&self) -> io::Result<&[u8]> {
+        self.peer_certificate
+            .as_deref()
+            .ok_or_else(|| corrupt("晋升写者缺少绑定证书"))
+    }
+    /// 替换备机已确认相同前缀后，在交付业务写入器前撤回原备机的中断恢复资格。
+    pub(crate) fn finish_promotion_source(
+        &mut self,
+        source_epoch: u64,
+        through: u64,
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        self.verify_bound_lease(deadline)?;
+        let key = PromotionClaim::key(&self.log);
+        let claim = PromotionClaim {
+            source_epoch,
+            through,
+            revision: None,
+            certificate: self.promotion_certificate()?.to_vec(),
+        };
+        let mut checks = self.comparisons();
+        checks.push(compare_value(&key, &claim.bytes(self.epoch)));
+        let delete = json!({"request_delete_range":{"key":STANDARD.encode(&key)}});
+        if self
+            .log
+            .client
+            .constrained_by(deadline)?
+            .transaction(checks, vec![delete])?
+            .is_none()
+        {
+            return Err(corrupt("晋升来源资格或主写权已变化"));
+        }
+        check_deadline(Some(deadline))
+    }
     /// 以证书绑定写权核验完整权威前缀，并将缺失后缀补齐到独占本地 WAL。
     ///
     /// 调用方须先完成备节点前缀协调并保持目录锁；本方法不代表业务状态已重放。
@@ -1142,6 +1362,39 @@ impl FencedLogWriter {
         self.reconcile_remote_prefix(stream, snapshot_seq, deadline)
     }
 
+    /// 原备机晋升后核验替换备机的等长前缀。只读取权威记录，替换节点无权提供待采纳意图。
+    pub(crate) fn verify_replacement_replica(
+        &mut self,
+        stream: &mut crate::TlsReplicaStream,
+        through: u64,
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        self.verify_bound_lease(deadline)?;
+        let identity = self.replica_identity();
+        let durable = crate::send_replica_fence(stream, identity, deadline)?;
+        if durable != through || self.log.committed_until(deadline)? != through {
+            return Err(corrupt("替换备节点的持久前缀不等于原备机晋升水位"));
+        }
+        crate::read_replica_prefix(
+            stream,
+            crate::ReplicaPrefixBoundary {
+                cluster_id: identity.cluster_id,
+                shard_id: identity.shard_id,
+                snapshot_seq: 0,
+                durable_seq: through,
+                writer_epoch: identity.epoch,
+            },
+            deadline,
+            |record| {
+                if self.log.read_until(record.shard_seq, deadline)?.as_ref() != Some(&record) {
+                    return Err(corrupt("替换备节点的记录内容与原备机不一致"));
+                }
+                Ok(())
+            },
+        )?;
+        self.verify_bound_lease(deadline)
+    }
+
     /// 从已认证备节点取得持久前缀，完整核对后采纳同步尾部。
     ///
     /// 调用方须验证快照与连接身份；返回后备节点仍暂停，主节点也须恢复状态才能开放流量。
@@ -1358,6 +1611,34 @@ impl FencedLogWriter {
             epoch: self.epoch,
             lease_id: self.lease,
         }
+    }
+    /// 构造可供准入线程使用的只读凭据。每次都通过 etcd 核对绑定的租约、纪元和证书。
+    /// 凭据不能续租或推进水位；持有副本不会延长主节点写权。
+    pub(crate) fn ingress_owner(
+        &self,
+        timeout: std::time::Duration,
+    ) -> matching_persistence::PrimaryWriteFence {
+        let identity = self.replica_identity();
+        let log = self.log.clone();
+        let certificate = if self.invalidated {
+            None
+        } else {
+            self.peer_certificate.clone()
+        };
+        matching_persistence::PrimaryWriteFence::new(
+            identity.cluster_id,
+            identity.shard_id,
+            identity.epoch,
+            move || {
+                let certificate = certificate.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "缺少有效的主写者证书")
+                })?;
+                let deadline = std::time::Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "准入期限溢出"))?;
+                log.verify_bound_replica_writer(identity, certificate, deadline)
+            },
+        )
     }
     /// 返回已经持久分配的写者纪元。
     pub fn epoch(&self) -> u64 {
@@ -1644,6 +1925,101 @@ fn check_deadline(deadline: Option<std::time::Instant>) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    #[ignore = "需要独立本地 etcd 测试集群"]
+    fn interrupted_promotion_is_bound_to_the_original_floor_until_replacement_resumes() {
+        let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS").unwrap();
+        let client = EtcdClient::new(
+            endpoints.split(',').map(str::to_owned).collect(),
+            Duration::from_secs(3),
+            true,
+        )
+        .unwrap();
+        let prefix = format!("/tide-test/promotion-restart/{}", std::process::id());
+        let log = FencedLog::new(client, &prefix, ClusterId(7), ShardId(8)).unwrap();
+        let mut old = log.acquire_bound(30, b"old").unwrap();
+        let epoch = old.epoch();
+        let state = matching_persistence::ReplicaEpochState {
+            cluster_id: 7,
+            shard_id: 8,
+            epoch,
+            durable_seq: 0,
+        };
+        let deadline = || std::time::Instant::now() + Duration::from_secs(5);
+        old.revoke().unwrap();
+        let valid = |expected| log.promotion_claim(state, 0, expected, b"candidate", deadline());
+        let claim = valid(epoch).unwrap();
+        let mut lost = log
+            .promote_source_until(epoch, 30, b"candidate", claim, deadline())
+            .unwrap();
+        // 事务已经生效，进程尚未来得及安装分片。续任时必须仍能认出原备机。
+        let interrupted = lost.epoch();
+        lost.revoke().unwrap();
+        assert!(
+            log.promotion_claim(state, 1, interrupted, b"candidate", deadline())
+                .is_err()
+        );
+        assert!(
+            log.promotion_claim(state, 0, interrupted, b"other", deadline())
+                .is_err()
+        );
+        let mut retry = log
+            .promote_source_until(
+                interrupted,
+                30,
+                b"candidate",
+                valid(interrupted).unwrap(),
+                deadline(),
+            )
+            .unwrap();
+        let new_epoch = retry.epoch();
+        let late = valid(new_epoch).unwrap();
+        // 读完重试资格后，原请求已完成。迟到的 CAS 不能再凭旧读结果升主。
+        retry.finish_promotion_source(epoch, 0, deadline()).unwrap();
+        retry.revoke().unwrap();
+        assert!(
+            log.promote_source_until(new_epoch, 30, b"candidate", late, deadline())
+                .is_err()
+        );
+        assert!(valid(new_epoch).is_err());
+        let mut next = log
+            .promote_bound(new_epoch, 30, b"actual-new-standby")
+            .unwrap();
+        next.revoke().unwrap();
+    }
+
+    #[test]
+    #[ignore = "需要独立本地 etcd 测试集群"]
+    fn exhausted_primary_epoch_never_installs_owner() {
+        let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS").unwrap();
+        let client = EtcdClient::new(
+            endpoints.split(',').map(str::to_owned).collect(),
+            Duration::from_secs(3),
+            true,
+        )
+        .unwrap();
+        let prefix = format!("/tide-test/primary-epoch-limit/{}", std::process::id());
+        let log = FencedLog::new(client.clone(), &prefix, ClusterId(1), ShardId(2)).unwrap();
+        let key = log.epoch_key();
+        let epoch = encode_u64(b"FLE1", u64::MAX);
+        let revision = client
+            .compare_and_swap(key.as_bytes(), crate::KvVersion::Absent, &epoch)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(log.promote_bound(u64::MAX, 30, b"cert"), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(
+            client.get(key.as_bytes()).unwrap(),
+            Some((revision, epoch.to_vec()))
+        );
+        assert_eq!(client.get(log.owner().as_bytes()).unwrap(), None);
+        assert_eq!(
+            client.get(log.owner_certificate().as_bytes()).unwrap(),
+            None
+        );
+    }
 
     #[test]
     #[ignore = "需要独立本地 etcd 测试集群"]
