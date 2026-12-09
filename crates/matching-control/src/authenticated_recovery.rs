@@ -8,8 +8,19 @@ use matching_runtime::{
 use std::{
     io,
     path::Path,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+
+/// 原备机的晋升依据，以及向管理调用者传递末端核验错误的位置。
+struct PromotionCheck {
+    /// 原备机接收复制时的旧主纪元。核对影子状态摘要时，按此纪元编码重放状态。
+    source_epoch: u64,
+    /// 与来源备机持久水位相同的独立影子检查点。
+    shadow: matching_runtime::ReplayCheckpoint,
+    /// 首次比对重放末端和影子检查点时发现的水位或摘要分歧。其他阶段的错误不会写入此处。
+    mismatch: Arc<OnceLock<&'static str>>,
+}
 
 /// 在指定可信状态和事件摘要下协调权威前缀、业务重放及认证复制。
 ///
@@ -40,14 +51,13 @@ pub struct AuthenticatedRecovery {
     max_state_bytes: usize,
     /// 单个复制帧的容量上限。
     max_frame: usize,
-    /// 一个恢复阶段的外围请求共用的超时时长，下一阶段重新计算截止时刻。
+    /// 控制存储和认证复制的操作时限。同一阶段共享传入的截止时刻，新阶段重新计时。
     timeout: Duration,
-    /// 已由备节点和权威日志协调的连续水位。
+    /// 本地创世 WAL 与权威、备机核对后的连续恢复末序号，前缀协调成功时写入。
     baseline: Option<u64>,
-    /// 人工晋升时原备机记录的旧主纪元，以及独立影子重放得到的末端水位和双摘要。
-    /// 配置了发布恢复时，来源资格的清理随此记录移交给发布恢复回调。
-    promoted_prefix: Option<(u64, matching_runtime::ReplayCheckpoint)>,
-    /// 是否已经核对重放生成的状态及事件。
+    /// 人工晋升提供的来源纪元、末端影子检查点和分歧记录。启用发布时，补发成功的回调负责清除来源资格。
+    promoted_prefix: Option<PromotionCheck>,
+    /// 重放已通过本次配置要求的检查，且主写权租约已再次核验；随后可协调本地尾部和恢复复制。
     replay_verified: bool,
 }
 
@@ -118,13 +128,18 @@ impl AuthenticatedRecovery {
         self.reconnect = Some(Box::new(connect));
         self
     }
-    /// 固定本次晋升已采纳的原备机前缀；替换备机只能证明相同的历史。
+    /// 绑定原备机的来源纪元和影子检查点，将末端核验的分歧原因交给发起晋升的管理调用者。
     pub(crate) fn with_promoted_prefix(
         mut self,
         previous_epoch: u64,
         shadow: matching_runtime::ReplayCheckpoint,
+        mismatch: Arc<OnceLock<&'static str>>,
     ) -> Self {
-        self.promoted_prefix = Some((previous_epoch, shadow));
+        self.promoted_prefix = Some(PromotionCheck {
+            source_epoch: previous_epoch,
+            shadow,
+            mismatch,
+        });
         self
     }
     /// 提供本次写者身份，供事件发布恢复绑定同一控制存储和命名空间。
@@ -185,7 +200,8 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
                 .claim_replication_only()?;
         }
         let deadline = self.deadline()?;
-        let baseline = if let Some((_, shadow)) = self.promoted_prefix {
+        let baseline = if let Some(check) = &self.promoted_prefix {
+            let shadow = check.shadow;
             if manager.state().local_durable_seq != shadow.shard_seq {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -250,19 +266,28 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
                 "恢复状态或事件摘要不一致",
             ));
         }
-        if let Some((previous_epoch, shadow)) = self.promoted_prefix {
+        if let Some(check) = &self.promoted_prefix {
+            let shadow = check.shadow;
             let digest = replay
                 .image
-                .promotion_source_digest(previous_epoch, self.max_state_bytes)
+                .promotion_source_digest(check.source_epoch, self.max_state_bytes)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "晋升末端摘要计算失败"))?;
-            if replay.image.snapshot_seq() != shadow.shard_seq
-                || digest != shadow.state_digest
-                || replay.event_hash != shadow.event_hash
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "晋升末端状态或有序事件摘要不匹配",
-                ));
+            let mismatch = if replay.image.snapshot_seq() != shadow.shard_seq {
+                Some("影子检查点水位不符")
+            } else {
+                match (
+                    digest != shadow.state_digest,
+                    replay.event_hash != shadow.event_hash,
+                ) {
+                    (true, true) => Some("状态摘要与有序事件摘要均不符"),
+                    (true, false) => Some("状态摘要不符"),
+                    (false, true) => Some("有序事件摘要不符"),
+                    (false, false) => None,
+                }
+            };
+            if let Some(reason) = mismatch {
+                check.mismatch.get_or_init(|| reason);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
             }
         }
         self.writer.verify_bound_lease(self.deadline()?)?;
@@ -280,12 +305,12 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
         let Some(recover) = self.recover_events.take() else {
             return Ok(None);
         };
-        let Some((previous, shadow)) = self.promoted_prefix.take() else {
+        let Some(check) = self.promoted_prefix.take() else {
             return Ok(Some(recover));
         };
         let complete = self
             .writer
-            .complete_promotion_operation(previous, shadow.shard_seq)?;
+            .complete_promotion_operation(check.source_epoch, check.shadow.shard_seq)?;
         let timeout = self.timeout;
         Ok(Some(Box::new(move |replay| {
             let output = recover(replay)?;
@@ -348,9 +373,12 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
             baseline,
             deadline,
         )?;
-        if let Some((previous, shadow)) = self.promoted_prefix {
-            self.writer
-                .finish_promotion_source(previous, shadow.shard_seq, deadline)?;
+        if let Some(check) = self.promoted_prefix {
+            self.writer.finish_promotion_source(
+                check.source_epoch,
+                check.shadow.shard_seq,
+                deadline,
+            )?;
         }
         self.writer.verify_bound_lease(deadline)?;
         if let Some(connect) = self.reconnect {

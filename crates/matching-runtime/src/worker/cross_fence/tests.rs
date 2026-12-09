@@ -1,6 +1,7 @@
 //! 核验跨分片控制在本地 WAL 的单序号执行、回执及恢复。
 mod ingress_race;
 use crate::test_directory::TestDirectory;
+use crate::worker::tests::retry_busy;
 use crate::{
     cross_control::{ControlAdmission, ControlKind},
     *,
@@ -300,10 +301,7 @@ fn atomic_user_cancel_and_global_kill_survive_cache_eviction_and_recovery() {
         (duplicate.seq, duplicate.outcome),
         (ack.seq, ack.outcome.clone())
     );
-    let image = shard
-        .handle()
-        .take_snapshot(7)
-        .unwrap()
+    let image = retry_busy(|| shard.handle().take_snapshot(7))
         .recv_timeout(WAIT)
         .unwrap()
         .unwrap();
@@ -454,10 +452,7 @@ fn atomic_user_cancel_and_global_kill_survive_cache_eviction_and_recovery() {
         EventEnvelope{payload:EngineEvent::OrderCanceled{order_id:OrderId(36),reason:CancelReason::UserRequested,..},..},
         EventEnvelope{payload:EngineEvent::ReservationReleased{order_id:OrderId(36),reason:ReservationReleaseReason::UserCancel,released:Some(assets),..},..}
     ] if assets.len()==1 && assets[0].atoms==1));
-    let snap = restored
-        .handle()
-        .take_snapshot(12)
-        .unwrap()
+    let snap = retry_busy(|| restored.handle().take_snapshot(12))
         .recv_timeout(WAIT)
         .unwrap()
         .unwrap();

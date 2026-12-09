@@ -242,7 +242,7 @@ fn oversized_release_is_replayed_byte_for_byte() {
     writer.revoke().unwrap();
 }
 
-/// 使用父测试的命名空间与日志目录时，子进程直接退出，保留远端租约和磁盘现场。
+/// 子进程将同一事件投递给两个必需消费者，仅为其中一个写回检查点就退出。接任者分别核对重复事件和下一条事件。
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn process_exit_before_and_after_checkpoint_cas() {
@@ -298,7 +298,10 @@ fn process_exit_before_and_after_checkpoint_cas() {
     for sink in [3, 7] {
         assert!(admin.received(sink, pos(1, 0)).unwrap().is_some())
     }
-    let j = f.journal();
+    // 新主独占另一份日志目录。用相同的已提交事件重建，不读取旧进程的日志水位。
+    let successor_dir = f.dir.join("successor");
+    let mut j = EventJournal::open(&successor_dir, ClusterId(3), ShardId(5)).unwrap();
+    j.append(1, &[event(1, 0), event(1, 1)]).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut writer = loop {
         match f.log.promote_bound(1, 60, b"parent") {
@@ -313,9 +316,43 @@ fn process_exit_before_and_after_checkpoint_cas() {
         }
     };
     let mut p = recover(&writer, &j);
+    let previous_epoch = admin.load(7).unwrap().unwrap().publisher_epoch;
+    assert!(p.lease.token().epoch() > previous_epoch);
+    assert_eq!(
+        p.collect_with(|_| panic!("未写检查点的消费者阻止回收"))
+            .unwrap(),
+        0
+    );
     assert_eq!(send(&mut p, &j, 3).unwrap(), Some(pos(1, 0)));
     assert_eq!(send(&mut p, &j, 7).unwrap(), Some(pos(1, 1)));
     assert_eq!(send(&mut p, &j, 3).unwrap(), Some(pos(1, 1)));
+    for sink in [3, 7] {
+        assert_eq!(send(&mut p, &j, sink).unwrap(), None);
+        p.checkpoint(sink).unwrap();
+        let cursor = admin.load(sink).unwrap().unwrap();
+        assert_eq!(cursor.position, pos(1, 1));
+        assert_eq!(cursor.publisher_epoch, p.lease.token().epoch());
+        for index in [0, 1] {
+            let mut canonical = matching_domain::snapshot_wire::SnapshotEncoder::new(4096);
+            matching_domain::encode_event_for_hash(&mut canonical, &event(1, index)).unwrap();
+            assert_eq!(
+                admin.received(sink, pos(1, index)).unwrap(),
+                Some(canonical.finish())
+            );
+        }
+        if sink == 3 {
+            assert_eq!(
+                p.collect_with(|floor| j.collect(floor, Duration::ZERO))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+    assert_eq!(
+        p.collect_with(|floor| j.collect(floor, Duration::ZERO))
+            .unwrap(),
+        1
+    );
     p.revoke().unwrap();
     writer.revoke().unwrap();
 }

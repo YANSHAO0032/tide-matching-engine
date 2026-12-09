@@ -29,6 +29,8 @@ flowchart TD
 
 对启用主备复制的分片，按 `shard_id` 采集 `engine_replication_blocked` 和 `engine_replication_lag`。前者由 0 转为 1 时，分片将已提交水位写入有界诊断通道的一条 `ReplicationBlocked` 记录。监控端可用该指标触发严重告警。后者以命令条数计量本地已同步、尚未得到提交确认的尾部。空闲时断线也可能阻塞准入，此时滞后量可以为零。两个指标均来自分片的并发观测值。
 
+人工晋升期间，若末端重放结果与同水位的影子状态摘要、有序事件哈希或两者不符，分片尚未启动。宿主可从 `ManualPromotion::complete` 返回的 `InvalidData` 获取集群、分片、晋升纪元、持久水位及分歧类别，据此告警并保留该水位的 WAL 和影子检查点供核对。现场判定见[主备切换故障演练](ha_drills.md)。
+
 ## 指标
 
 队列深度与容量是所有受监测分片的瞬时合计。`engine_queue_wait_us` 测量每条成功入队消息从入队到出队的时间，覆盖变更、查询和控制消息；入队失败不计样本。`engine_commands_total` 统计已有最终回复的正式命令和低层变更，包含幂等命中；`engine_reject_total` 统计其中的入口或业务拒绝；`engine_trades_total` 按实际结果中的真实成交事件计数，不重复计入幂等回复。`engine_match_latency_us` 测量分片内限价或市价撮合候选处理，包含拒绝和幂等命中的候选检查，不包含队列等待及批次同步；正式批次在候选生成后立即采样，因此提交失败的候选也可能留下样本。`engine_wal_append_latency_us` 和 `engine_wal_fsync_latency_us` 分别测量写入器实际追加和同步调用，包含失败调用；已注册写入器的同步耗时包含清单持久登记。`engine_snapshot_duration_ms` 从后台写入器取出请求开始计时，到文件写入和清单登记结束为止；`engine_snapshot_failures_total` 记录已接收请求的失败次数，不包含入队前被拒绝的请求。直方图使用本地单调时钟，名称中的单位分别为微秒或毫秒，互斥桶在输出时转换为累计桶；各原子值的并发读取不构成一致切面。计数是进程生命周期内的观测，不写 WAL，不作为恢复依据；溢出时保留原值并设置 `engine_metrics_overflow`，汇总本身溢出时返回错误。内存分片不输出 WAL 直方图。其他组件指标仍未全部覆盖。

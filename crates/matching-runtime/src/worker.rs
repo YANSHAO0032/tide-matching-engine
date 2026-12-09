@@ -1,5 +1,7 @@
 //! 分片工作线程及进程内消息。
 mod cross_fence;
+#[cfg(test)]
+mod ha_local_drill;
 mod market_transfer;
 mod migration_worker;
 mod replication;
@@ -7657,7 +7659,8 @@ mod tests {
         assert_eq!(replayed.event_hash, live_hash.finish());
     }
 
-    fn retry_busy<T>(mut f: impl FnMut() -> Result<T, ShardError>) -> T {
+    /// 只在请求尚未入队且入口报告繁忙时重试；已入队的请求只等待一次回复。
+    pub(super) fn retry_busy<T>(mut f: impl FnMut() -> Result<T, ShardError>) -> T {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match f() {

@@ -18,6 +18,8 @@ enum Fault {
     State,
     /// 篡改独立有序事件哈希。
     Events,
+    /// 影子节点落盘另一条合法命令，在相同序号得到不同的重放结果。
+    DivergentWal,
     /// 替换备机的 WAL 比原备机多一条记录，该记录只在权威端登记了旧主复制意图。
     Ahead,
 }
@@ -28,6 +30,12 @@ fn promotion_halts_on_state_or_event_divergence_or_extra_replica_tail() {
     for fault in [Fault::State, Fault::Events, Fault::Ahead] {
         role_swap(Some(fault));
     }
+}
+
+#[test]
+#[ignore = "需要独立本地 etcd 测试集群"]
+fn divergent_shadow_wal_blocks_promotion_and_reports_digest_fault() {
+    role_swap(Some(Fault::DivergentWal));
 }
 
 #[test]
@@ -100,14 +108,14 @@ fn role_swap(fault: Option<Fault>) {
         old.prepare(&record(seq)).unwrap();
     }
     // 来源备机只同步第一条；第二条虽有旧主意图，却没有备机持久证明。
-    let create_replica = |dir: &std::path::Path, count: u64| {
+    let create_replica = |dir: &std::path::Path, records: &[WalRecord]| {
         let mut local = RegisteredAppender::new(
             SegmentWriter::new(dir.join("wal"), 4096).unwrap(),
             ManifestManager::<FileManifestStorage>::open(dir.join("manifest")).unwrap(),
         )
         .unwrap();
-        for seq in 1..=count {
-            local.append(&record(seq)).unwrap();
+        for record in records {
+            local.append(record).unwrap();
         }
         local.sync().unwrap();
         drop(local);
@@ -126,19 +134,22 @@ fn role_swap(fault: Option<Fault>) {
         let standby = StandbyReplica::new(batcher, cluster.0, shard.0, before.epoch, 8).unwrap();
         FencedStandbyReplica::new(
             standby,
-            ReplicaEpochStore::create(dir.join("epoch"), cluster.0, shard.0, before.epoch, count)
-                .unwrap(),
+            ReplicaEpochStore::create(
+                dir.join("epoch"),
+                cluster.0,
+                shard.0,
+                before.epoch,
+                u64::try_from(records.len()).unwrap(),
+            )
+            .unwrap(),
         )
         .unwrap()
     };
-    let mut replacement_replica = create_replica(
-        &replacement,
-        if matches!(fault, Some(Fault::Ahead)) {
-            2
-        } else {
-            1
-        },
-    );
+    let mut replacement_records = vec![record(1)];
+    if matches!(fault, Some(Fault::Ahead)) {
+        replacement_records.push(record(2));
+    }
+    let mut replacement_replica = create_replica(&replacement, &replacement_records);
     let routes = RouteTable::new([MarketRoute {
         market_id: market,
         shard_id: shard,
@@ -185,7 +196,13 @@ fn role_swap(fault: Option<Fault>) {
     for child in ["wal", "manifest"] {
         std::fs::create_dir_all(shadow.join(child)).unwrap();
     }
-    drop(create_replica(&shadow, 1));
+    let mut shadow_record = record(1);
+    if matches!(fault, Some(Fault::DivergentWal)) {
+        shadow_record.command_id = 99;
+        shadow_record.payload =
+            matching_domain::encode_wal_command(&fee_update_command(99, market)).unwrap();
+    }
+    drop(create_replica(&shadow, &[shadow_record]));
     let manager =
         ManifestManager::<FileManifestStorage>::open_recovery(shadow.join("manifest")).unwrap();
     let shadow_replay = matching_runtime::recover_market_data_from_genesis(
@@ -207,7 +224,8 @@ fn role_swap(fault: Option<Fault>) {
         Some(Fault::Events) => shadow_digest.event_hash[0] ^= 1,
         _ => {}
     }
-    let mut promotion = ManualPromotion::standby(log.clone(), create_replica(&source, 1));
+    let mut promotion =
+        ManualPromotion::standby(log.clone(), create_replica(&source, &[record(1)]));
     assert_eq!(promotion.role(deadline()).unwrap(), PromotionRole::Standby);
     assert_eq!(log.committed().unwrap(), 0);
     old.revoke().unwrap();
@@ -333,9 +351,38 @@ fn role_swap(fault: Option<Fault>) {
             stream,
         );
         if fault.is_some() {
-            assert!(result.is_err());
+            let error = result.err().expect("故障晋升应在开放准入前失败");
+            if matches!(
+                fault,
+                Some(Fault::State | Fault::Events | Fault::DivergentWal)
+            ) {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+                let cause = match fault {
+                    Some(Fault::State) => "状态摘要不符",
+                    Some(Fault::Events) => "有序事件摘要不符",
+                    Some(Fault::DivergentWal) => "状态摘要与有序事件摘要均不符",
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "集群 {} 分片 {} 晋升纪元 {} 在持久水位 1 核验失败：{cause}",
+                        cluster.0, shard.0, next.epoch
+                    )
+                );
+                assert!(!source.join("events").exists());
+                assert!(cursors.load(7).unwrap().is_none());
+                for event in &shadow_replay.executions[0].events {
+                    let position = matching_control::CursorPosition {
+                        shard_seq: event.shard_seq,
+                        event_index: event.event_index,
+                    };
+                    assert!(cursors.received(7, position).unwrap().is_none());
+                }
+            }
             assert_eq!(promotion.role(deadline()).unwrap(), PromotionRole::Blocked);
             assert_eq!(log.committed().unwrap(), 1);
+            assert_eq!(log.read(1).unwrap().unwrap(), record(1));
             assert!(log.read(2).unwrap().is_none());
             server.join().unwrap();
             return;

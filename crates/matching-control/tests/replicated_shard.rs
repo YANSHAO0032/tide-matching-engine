@@ -1,4 +1,6 @@
 //! 验证正式分片通过认证复制写入双侧真实 WAL。
+#[path = "replicated_shard/ha_failover.rs"]
+mod ha_failover;
 #[path = "replicated_shard/live_replication.rs"]
 mod live_replication;
 #[path = "replicated_shard/promotion.rs"]
