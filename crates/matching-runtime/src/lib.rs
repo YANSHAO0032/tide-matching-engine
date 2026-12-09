@@ -37,11 +37,11 @@ mod worker;
 pub use idempotency::IdempotencyConfig;
 /// 正式限价下单使用的可信市场策略与资源上限。
 pub use place_config::{PlaceConfigError, PlaceLimits, PlaceSupportConfig};
-/// 本地持久命令、快照和行情恢复入口。
+/// 持久命令、快照与行情恢复，以及复制分片的已提交事件登记与恢复接口。
 pub use recovery::{
-    CommittedMarketDataReplay, RecoveredCommand, ReplayCheckpoint, ReplicatedRecoveryCoordinator,
-    SnapshotRecoveryRecords, SnapshotReplayResult, recover_local_commands,
-    recover_market_data_from_genesis, recover_snapshot_records,
+    CommittedEventOutput, CommittedMarketDataReplay, EventOutputRecovery, RecoveredCommand,
+    ReplayCheckpoint, ReplicatedRecoveryCoordinator, SnapshotRecoveryRecords, SnapshotReplayResult,
+    recover_local_commands, recover_market_data_from_genesis, recover_snapshot_records,
     recover_snapshot_records_with_genesis, recover_verified_genesis_records,
     recover_verified_snapshot_records_with_genesis,
 };

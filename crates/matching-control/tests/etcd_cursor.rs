@@ -324,3 +324,28 @@ fn required_sinks_are_durable_and_updates_are_versioned() {
     assert_eq!(updated.generation, 2);
     assert_eq!(store.load_required_sinks().unwrap(), Some(updated));
 }
+
+#[test]
+#[ignore = "需要独立本地 etcd 测试集群"]
+fn durable_inbox_is_empty_before_any_authorized_delivery() {
+    let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS")
+        .unwrap()
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let client = EtcdClient::new(endpoints, Duration::from_secs(3), true).unwrap();
+    let prefix = format!("/tide-test/inbox/{}", std::process::id());
+    let store = CursorStore::new(client, &prefix, ClusterId(3), ShardId(5)).unwrap();
+    assert!(
+        store
+            .received(
+                42,
+                CursorPosition {
+                    shard_seq: 1,
+                    event_index: 0
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
+}

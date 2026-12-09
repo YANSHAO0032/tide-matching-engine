@@ -281,9 +281,12 @@ fn coordinator_process_exit_keeps_partial_operation_until_takeover() {
         );
         match EtcdControlStore::acquire(client.clone(), &prefix, CLUSTER, 30) {
             Ok(owner) => break owner,
+            // 旧租约可能在申请事务失败后、重读所有者前到期，此时也须重新申请。
             Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && std::time::Instant::now() < deadline =>
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock
+                ) && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(100));
             }

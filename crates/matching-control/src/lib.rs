@@ -1,9 +1,14 @@
-//! 控制平面的线性一致存储适配，不进入撮合线程。
+//! 分片控制存储、认证复制与事件发布。分片线程同步写入本地事件日志，发布线程负责向必需收件箱投递。
 mod authenticated_recovery;
 mod cross_control;
 mod cursor;
 mod etcd;
 mod fenced_log;
+pub mod journal;
+mod promotion;
+mod publication;
+mod publisher;
+mod replacement_wal;
 mod replica_tls;
 mod replicated_appender;
 mod replication;
@@ -22,6 +27,10 @@ pub use cursor::{
 pub use etcd::{EtcdClient, KvVersion};
 /// 原子写权与跨主机连续持久日志。
 pub use fenced_log::{DigestCheckpoint, FencedLog, FencedLogWriter, ReplicaWriterIdentity};
+/// 由备机发起的人工晋升及其写权状态。
+pub use promotion::{ManualPromotion, PromotionConfig, PromotionRole};
+/// 分片业务事件日志和异步发布配置。
+pub use publication::PublicationConfig;
 /// 完成双向 TLS 与固定证书校验的复制连接。
 pub use replica_tls::{TlsReplicaStream, replica_client_config, replica_server_config};
 /// 本地同步后通过外围线程等待备节点确认的写入器。

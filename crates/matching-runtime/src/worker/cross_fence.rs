@@ -29,31 +29,38 @@ pub(super) fn coordinated(payload: &Command) -> bool {
     fields(payload).is_some()
 }
 
-/// 实时路径先核对预期纪元，再向实际持有写权的本地租约或认证复制写者校验。
+/// 若控制命令携带预期主节点纪元，先与本次写者纪元比对。
+/// 复制分片在幂等查找和序号分配前核验写权。本地持久分片对分片开关和跨分片撤单、开关操作核验文件租约。
 pub(super) fn verify_owner(
     payload: &Command,
     gate: &mut LocalDurableCommit,
     place: Option<&PlaceRuntimeState>,
     identity: (ClusterId, ShardId),
 ) -> Result<(), FormalError> {
-    let Some((_, _, _, _, expected)) = fields(payload) else {
-        return Ok(());
+    let expected = match payload {
+        Command::ShardKillSwitch(input) => Some(input.expected_primary_epoch),
+        Command::ApplyGlobalControlFenceShard(input) => Some(input.expected_primary_epoch),
+        Command::ApplyUserControlFenceShard(input) => Some(input.expected_primary_epoch),
+        _ => None,
     };
     let stale = FormalError::Rejected(RejectReason::StalePrimaryEpoch);
-    if expected != gate.epoch {
+    if expected.is_some_and(|epoch| epoch != gate.epoch) {
         return Err(stale);
     }
-    if gate.event_hasher.is_some() {
-        gate.batcher
-            .verify_control_owner(expected)
-            .map_err(|_| stale)
-    } else {
+    if gate.batcher.appender().replication_ready().is_some() {
+        return gate
+            .batcher
+            .verify_control_owner(gate.epoch)
+            .map_err(|_| stale);
+    }
+    if coordinated(payload) || matches!(payload, Command::ShardKillSwitch(_)) {
         place
             .and_then(|p| p.config.primary_lease.as_ref())
             .ok_or(stale)?
-            .verify(identity.0, identity.1, expected)
-            .map_err(|_| stale)
+            .verify(identity.0, identity.1, gate.epoch)
+            .map_err(|_| stale)?;
     }
+    Ok(())
 }
 
 impl FenceReceipt {

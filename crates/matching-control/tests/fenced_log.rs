@@ -6,6 +6,84 @@ use std::time::Duration;
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
+fn manual_promotion_consumes_exact_previous_epoch_once() {
+    let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS").unwrap();
+    let client = EtcdClient::new(
+        endpoints.split(',').map(str::to_owned).collect(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("/tide-test/promotion/{}-{stamp}", std::process::id());
+    let log = FencedLog::new(client, &prefix, ClusterId(1), ShardId(2)).unwrap();
+    let cert = include_bytes!("fixtures/test-client.der");
+    let deadline = || std::time::Instant::now() + Duration::from_secs(3);
+    assert!(log.promote_bound(0, 30, cert).is_err());
+    assert!(log.promote_bound(1, 30, cert).is_err());
+    let mut old = log.acquire_bound(30, cert).unwrap();
+    let identity = old.replica_identity();
+    let prepared = WalRecord {
+        cluster_id: 1,
+        shard_id: 2,
+        flags: 0,
+        epoch: old.epoch(),
+        shard_seq: 1,
+        engine_time: 0,
+        command_id: 1,
+        payload: vec![7],
+    };
+    old.prepare(&prepared).unwrap();
+    assert!(log.promote_bound(identity.epoch, 30, cert).is_err());
+    let endpoint = endpoints.split(',').next().unwrap();
+    ureq::post(&format!("{endpoint}/v3/lease/revoke"))
+        .set("Content-Type", "application/json")
+        .send_string(&serde_json::json!({"ID": identity.lease_id.to_string()}).to_string())
+        .unwrap();
+    assert!(log.promote_bound(identity.epoch, 30, &[]).is_err());
+
+    // 同一条管理指令同时抵达两个候选者，只有一个能取得写权。
+    let barrier = std::sync::Barrier::new(2);
+    let compete = || {
+        barrier.wait();
+        log.promote_bound(identity.epoch, 30, cert)
+    };
+    let mut winner = std::thread::scope(|scope| {
+        let first = scope.spawn(compete);
+        match (compete(), first.join().unwrap()) {
+            (Ok(writer), Err(_)) | (Err(_), Ok(writer)) => writer,
+            _ => panic!("晋升竞争必须有且仅有一个写者"),
+        }
+    });
+    assert_eq!(identity.epoch.checked_add(1), Some(winner.epoch()));
+    assert!(old.commit_prepared(&prepared).is_err());
+    assert_eq!(log.committed().unwrap(), 0);
+    assert!(
+        log.verify_bound_replica_writer(identity, cert, deadline())
+            .is_err()
+    );
+    log.verify_bound_replica_writer(winner.replica_identity(), cert, deadline())
+        .unwrap();
+    let fresh = WalRecord {
+        epoch: winner.epoch(),
+        command_id: 2,
+        payload: vec![8],
+        ..prepared
+    };
+    assert_eq!(winner.append(&fresh).unwrap(), 1);
+    winner.revoke().unwrap();
+    assert!(log.promote_bound(identity.epoch, 30, cert).is_err());
+    let mut successor = log.promote_bound(winner.epoch(), 30, cert).unwrap();
+    assert_eq!(winner.epoch().checked_add(1), Some(successor.epoch()));
+    assert_eq!(log.read(1).unwrap(), Some(fresh));
+    successor.revoke().unwrap();
+}
+
+#[test]
+#[ignore = "需要独立本地 etcd 测试集群"]
 fn genesis_protocol_requires_empty_log_before_first_write() {
     let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS")
         .unwrap()

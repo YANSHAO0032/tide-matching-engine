@@ -20,7 +20,14 @@ pub trait ReplicationStream: Read + Write + Send + 'static {
 ///
 /// 实现者须保证比较写权与推进前缀属于同一原子操作；错误或结果未知不得视为成功。
 pub trait ReplicaCommitFence: Send + 'static {
-    /// 在分配分片序号前核验已认证主写者的写权。提交复制前缀时仍须重新比较写权。
+    /// 为接入层提供限时的只读写权凭据。正式主分片启动时要求提供此凭据。
+    fn primary_write_fence(
+        &self,
+        _timeout: Duration,
+    ) -> Option<matching_persistence::PrimaryWriteFence> {
+        None
+    }
+    /// 正式分片在分配业务序号前、认证写入器在追加本地 WAL 前，以此核验当前主写者。提交复制前缀时仍须重新比较写权。
     fn verify_control_owner(&mut self, _epoch: u64, _deadline: Instant) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -74,6 +81,12 @@ where
 }
 
 impl ReplicaCommitFence for crate::FencedLogWriter {
+    fn primary_write_fence(
+        &self,
+        timeout: Duration,
+    ) -> Option<matching_persistence::PrimaryWriteFence> {
+        Some(self.ingress_owner(timeout))
+    }
     fn verify_control_owner(&mut self, epoch: u64, deadline: Instant) -> io::Result<()> {
         if self.epoch() != epoch {
             return Err(io::Error::new(
@@ -121,9 +134,9 @@ impl ReplicationStream for std::net::TcpStream {
 
 /// 交给外围线程顺序处理的写权核验、首次复制、补传和摘要登记请求。
 enum Request {
-    /// 在序号分配前查验主写者的实时凭据。
+    /// 分片变更在取号前、认证 WAL 记录在本地追加前，通过复制线程核验当前写权。
     Verify {
-        /// 子命令要求的主节点纪元。
+        /// 待执行变更或待追加记录要求的主节点纪元。
         epoch: u64,
         /// 读取控制存储的截止时间。
         deadline: Instant,
@@ -238,6 +251,8 @@ struct PendingRetry {
 /// 单次会话遇到传输错误即停止；可重连会话保留已同步记录并在原纪元补传。
 /// 权威、数据校验或本地 I/O 错误均停止写入。
 pub struct ReplicatedAppender<A> {
+    /// 正式分片与入口共享的只读验权凭据。认证追加还用它比对记录的集群、分片和纪元。
+    primary_fence: Option<matching_persistence::PrimaryWriteFence>,
     /// 本机独占的 WAL 和清单写入器。
     local: A,
     /// 尚待同步与复制的有界记录。
@@ -357,6 +372,7 @@ impl<A: DurableAppender> ReplicatedAppender<A> {
         if let Some(stream) = stream.as_mut() {
             stream.set_io_timeout(timeout)?;
         }
+        let primary_fence = fence.primary_write_fence(timeout);
         let renewal_interval = fence.renewal_interval();
         if renewal_interval.is_some_and(|interval| interval.is_zero()) {
             return Err(io::Error::new(
@@ -530,6 +546,7 @@ impl<A: DurableAppender> ReplicatedAppender<A> {
                 }
             })?;
         Ok(Self {
+            primary_fence,
             local,
             pending: Vec::new(),
             pending_bytes: 16,
@@ -573,6 +590,9 @@ impl<A: DurableAppender> ReplicatedAppender<A> {
 }
 
 impl<A: DurableAppender> DurableAppender for ReplicatedAppender<A> {
+    fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
+        self.primary_fence.clone()
+    }
     fn verify_control_owner(&mut self, epoch: u64) -> io::Result<()> {
         if self.halted || (!self.reconnecting && !self.health.ready()) {
             return Err(io::Error::other("复制写入器已停止"));
@@ -651,6 +671,11 @@ impl<A: DurableAppender> DurableAppender for ReplicatedAppender<A> {
             command_id: record.command_id,
             payload,
         };
+        if let Some(fence) = &self.primary_fence {
+            // 本地追加也核验当前证书绑定，随后登记意图和提交时仍须执行权威事务。
+            fence.check_identity(record.cluster_id, record.shard_id, record.epoch)?;
+            self.verify_control_owner(record.epoch)?;
+        }
         if let Err(error) = self.local.append(record) {
             self.halted = true;
             self.health.0.store(false, Ordering::Release);

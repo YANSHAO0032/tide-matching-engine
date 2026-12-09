@@ -312,7 +312,15 @@ where
             };
             let mut stale_retries = 0_u8;
             let result = loop {
-                // 每次投递尝试在连接线程检查权威，不持共享锁。已准入的旧请求由分片本地纪元隔开。
+                // 每次投递在共享锁外核对主写权与控制准入，分片在处理已入队的请求时再次核验。
+                if shard.verify_primary_write().is_err() {
+                    self.reject_request(
+                        stream,
+                        request_id,
+                        matching_domain::RejectReason::StalePrimaryEpoch,
+                    )?;
+                    continue 'requests;
+                }
                 let current = shard
                     .admission_status(self.session.authenticated_user())
                     .map_err(|e| GatewayTransportError::Gateway(crate::GatewayError::Ingress(e)))?;

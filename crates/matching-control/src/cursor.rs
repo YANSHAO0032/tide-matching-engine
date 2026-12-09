@@ -1,4 +1,7 @@
 //! 按集群、分片和消费者隔离的持久游标与发布者围栏。
+mod delivery;
+mod renewal;
+
 use crate::EtcdClient;
 use crate::etcd::{put, value_compare, version_compare};
 use matching_domain::{ClusterId, ShardId};
@@ -11,21 +14,21 @@ use std::{
     },
 };
 
-/// 一个分片内最后获得持久确认的事件位置。
+/// 单条事件在分片内的位置，按命令序号、批内索引依次比较。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CursorPosition {
     /// 事件所属的严格正分片序号。
     pub shard_seq: u64,
-    /// 命令内事件索引。
+    /// 同一命令内从零开始的事件索引。
     pub event_index: u32,
 }
 
 /// 单个消费者的持久确认位置和版本。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorCheckpoint {
-    /// 最后持久确认的事件位置。
+    /// 最近写回共享存储的确认位置，可落后于收件箱已持久接收的位置。
     pub position: CursorPosition,
-    /// 最后推进该位置的发布者纪元。
+    /// 最后一次写入此检查点的发布者纪元。
     pub publisher_epoch: u64,
     /// 此消费者游标的严格递增版本。
     pub generation: u64,
@@ -51,6 +54,8 @@ pub struct PublisherToken {
     lease_id: i64,
     /// 持久递增的发布者纪元。
     epoch: u64,
+    /// 随发布令牌逐次验证的条件。认证主节点绑定写权，独立租约则要求分片尚无主写者纪元。
+    primary: Vec<Value>,
     /// 本进程中所有副本共享的不可恢复失效标记。
     invalidated: Arc<AtomicBool>,
 }
@@ -71,6 +76,8 @@ pub struct PublisherLease {
     client: EtcdClient,
     /// 可供游标事务验证的身份。
     token: PublisherToken,
+    /// 长时间遍历消费者或事件分块时，按租约时长的三分之一续租。
+    renewal_interval: std::time::Duration,
     /// 是否已经收到撤销成功响应。
     revoked: bool,
 }
@@ -79,6 +86,8 @@ pub struct PublisherLease {
 pub struct CursorStore {
     /// 执行事务和一致性读取的客户端。
     client: EtcdClient,
+    /// 用于核对本地事件日志的集群与分片。
+    pub(crate) identity: (ClusterId, ShardId),
     /// 精确绑定的集群分片命名空间。
     namespace: String,
 }
@@ -135,7 +144,7 @@ fn abort(client: &EtcdClient, lease: i64, cause: io::Error) -> io::Error {
 }
 
 impl PublisherLease {
-    /// 获取独占租约并在同一事务中递增分片发布者纪元。
+    /// 在尚无主写者纪元的分片申请独立发布租约。取得独占发布权和递增发布者纪元在同一事务完成。
     pub fn acquire(
         client: EtcdClient,
         prefix: &str,
@@ -144,6 +153,17 @@ impl PublisherLease {
         ttl_seconds: u64,
     ) -> io::Result<Self> {
         let namespace = namespace(prefix, cluster, shard)?;
+        // 分片启用高可用写者后，低层独立租约无法绕过主权约束。
+        let standalone = version_compare(&format!("{namespace}/fenced-log/epoch"), None);
+        Self::acquire_in(client, namespace, ttl_seconds, vec![standalone])
+    }
+    /// 将主写权与新发布租约的获得放在同一事务。
+    fn acquire_in(
+        client: EtcdClient,
+        namespace: String,
+        ttl_seconds: u64,
+        primary: Vec<Value>,
+    ) -> io::Result<Self> {
         let owner = owner_key(&namespace);
         let epoch = epoch_key(&namespace);
         let lease = client.grant_lease(ttl_seconds)?;
@@ -157,10 +177,11 @@ impl PublisherLease {
                 let next = previous
                     .checked_add(1)
                     .ok_or_else(|| invalid("发布者纪元耗尽"))?;
-                let comparisons = vec![
+                let mut comparisons = vec![
                     version_compare(&owner, None),
                     version_compare(&epoch, revision),
                 ];
+                comparisons.extend(primary.iter().cloned());
                 let writes = vec![
                     put(&epoch, &next.to_be_bytes(), None),
                     put(&owner, &lease.to_be_bytes(), Some(lease)),
@@ -170,12 +191,20 @@ impl PublisherLease {
                         client: client.clone(),
                         token: PublisherToken {
                             namespace: namespace.clone(),
+                            primary: primary.clone(),
                             lease_id: lease,
                             epoch: next,
                             invalidated: Arc::new(AtomicBool::new(false)),
                         },
+                        renewal_interval: std::time::Duration::from_secs(ttl_seconds) / 3,
                         revoked: false,
                     });
+                }
+                if client.transaction(primary.clone(), vec![])?.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "主节点已失去发布资格",
+                    ));
                 }
                 if client.get(owner.as_bytes())?.is_some() {
                     return Err(io::Error::new(
@@ -197,14 +226,7 @@ impl PublisherLease {
     }
     /// 刷新远程租约；失败时调用方须停止发布。
     pub fn keep_alive(&self) -> io::Result<()> {
-        if self.revoked || self.token.is_locally_invalidated() {
-            return Err(io::Error::other("发布者租约已撤销"));
-        }
-        let result = self.client.keep_lease(self.token.lease_id);
-        if result.is_err() {
-            self.token.invalidated.store(true, Ordering::Release);
-        }
-        result
+        renew_current(&self.client, &self.token)
     }
     /// 显式撤销租约；仅收到远程成功响应后标记完成。
     pub fn revoke(&mut self) -> io::Result<()> {
@@ -216,28 +238,40 @@ impl PublisherLease {
         self.revoked = true;
         Ok(())
     }
-    /// 线性一致核验租约和发布者纪元；发布前仍须遵循外围 fencing 协议。
+    /// 线性一致核验发布者租约、纪元及取得令牌时的主写权条件。实际投递时再次核验。
     pub fn verify(&self) -> io::Result<()> {
-        if self.revoked || self.token.is_locally_invalidated() {
-            return Err(io::Error::other("发布者租约已撤销"));
-        }
-        let comparisons = token_compares(&self.token);
-        let result = self.client.transaction(comparisons, vec![]);
-        if !matches!(result, Ok(Some(_))) {
-            self.token.invalidated.store(true, Ordering::Release);
-        }
-        if result?.is_none() {
-            return Err(io::Error::other("发布者租约已失效"));
-        }
-        Ok(())
+        verify_current(&self.client, &self.token)
     }
 }
 
+/// 刷新前检查主写权与发布权；任一远端结果未知都使本地令牌永久失效。
+fn renew_current(client: &EtcdClient, token: &PublisherToken) -> io::Result<()> {
+    verify_current(client, token)?;
+    client
+        .keep_lease(token.lease_id)
+        .inspect_err(|_| token.invalidated.store(true, Ordering::Release))
+}
+
+/// 本地已失效时直接拒绝，其余情况在同一事务核对全部所有权。
+fn verify_current(client: &EtcdClient, token: &PublisherToken) -> io::Result<()> {
+    if token.is_locally_invalidated() {
+        return Err(io::Error::other("发布者租约已失效"));
+    }
+    let result = client.transaction(token_compares(token), vec![]);
+    if !matches!(result, Ok(Some(_))) {
+        token.invalidated.store(true, Ordering::Release);
+    }
+    result?.ok_or_else(|| io::Error::other("发布者租约已失效"))?;
+    Ok(())
+}
+
 fn token_compares(token: &PublisherToken) -> Vec<Value> {
-    vec![
+    let mut comparisons = vec![
         value_compare(&owner_key(&token.namespace), &token.lease_id.to_be_bytes()),
         value_compare(&epoch_key(&token.namespace), &token.epoch.to_be_bytes()),
-    ]
+    ];
+    comparisons.extend(token.primary.iter().cloned());
+    comparisons
 }
 
 impl CursorStore {
@@ -248,12 +282,27 @@ impl CursorStore {
         cluster: ClusterId,
         shard: ShardId,
     ) -> io::Result<Self> {
-        Ok(Self {
+        Ok(Self::from_namespace(
             client,
-            namespace: namespace(prefix, cluster, shard)?,
-        })
+            namespace(prefix, cluster, shard)?,
+            cluster,
+            shard,
+        ))
     }
-    /// 线性一致读取消费者最近持久确认的位置。
+    /// 使用控制存储已验证的分片命名空间。
+    pub(crate) fn from_namespace(
+        client: EtcdClient,
+        namespace: String,
+        cluster: ClusterId,
+        shard: ShardId,
+    ) -> Self {
+        Self {
+            client,
+            namespace,
+            identity: (cluster, shard),
+        }
+    }
+    /// 线性一致读取消费者最近写回的检查点，尚未写回时返回空。
     pub fn load(&self, sink: u64) -> io::Result<Option<CursorCheckpoint>> {
         self.client
             .get(cursor_key(&self.namespace, sink).as_bytes())?
@@ -269,7 +318,40 @@ impl CursorStore {
             .transpose()
     }
 
-    /// 以版本比较写入必需消费者集合；调用方负责管理员授权。
+    /// 在同一事务检查主写权与尚未配置的必需集合，模式键随本次主租约消失。
+    pub(crate) fn claim_replication_only(
+        &self,
+        lease_id: i64,
+        primary: &[Value],
+    ) -> io::Result<()> {
+        let mut checks = primary.to_vec();
+        checks.push(version_compare(
+            &format!("{}/required-sinks", self.namespace),
+            None,
+        ));
+        let key = self.replication_only_key();
+        if self
+            .client
+            .transaction(
+                checks,
+                vec![put(&key, &lease_id.to_be_bytes(), Some(lease_id))],
+            )?
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "主写权已变化或分片要求持久发布",
+            ));
+        }
+        Ok(())
+    }
+    /// 仅复制分片与首次启用必需消费者集合的互斥键。
+    fn replication_only_key(&self) -> String {
+        format!("{}/publisher/replication-only", self.namespace)
+    }
+
+    /// 以集合版本和回收授权版本为条件写入配置，调用方负责管理员授权。
+    /// 首次配置须等仅复制模式退出。已登记回收水位时，配置中的每个消费者都须有覆盖该水位的持久检查点。
     pub fn set_required_sinks(
         &self,
         expected: Option<u64>,
@@ -284,14 +366,14 @@ impl CursorStore {
         let key = format!("{}/required-sinks", self.namespace);
         let current = self.client.get(key.as_bytes())?;
         let (version, generation) = match current {
-            None if expected.is_none() => (crate::KvVersion::Absent, 1),
+            None if expected.is_none() => (None, 1),
             Some((revision, bytes)) => {
                 let current = decode_sinks(&bytes)?;
                 if expected != Some(current.generation) {
                     return Err(io::Error::other("消费者集合版本冲突"));
                 }
                 (
-                    crate::KvVersion::Revision(revision),
+                    Some(revision),
                     current
                         .generation
                         .checked_add(1)
@@ -304,12 +386,31 @@ impl CursorStore {
             generation,
             sinks: sinks.to_vec(),
         };
+        // 集合版本与回收授权同时比较，防止新增消费者落在已删前缀内。
+        let (floor_revision, floor) = self.gc_authority()?;
+        if let Some(floor) = floor {
+            for &sink in sinks {
+                if self
+                    .load(sink)?
+                    .is_none_or(|cursor| cursor.position < floor)
+                {
+                    return Err(invalid("必需消费者游标落后于已授权回收水位"));
+                }
+            }
+        }
+        let mut compares = vec![
+            version_compare(&key, version),
+            version_compare(&self.gc_key(), floor_revision),
+        ];
+        if version.is_none() {
+            compares.push(version_compare(&self.replication_only_key(), None));
+        }
         if self
             .client
-            .compare_and_swap(key.as_bytes(), version, &encode_sinks(&next)?)?
+            .transaction(compares, vec![put(&key, &encode_sinks(&next)?, None)])?
             .is_none()
         {
-            return Err(io::Error::other("消费者集合版本冲突"));
+            return Err(io::Error::other("消费者集合、回收水位或在役复制模式已变化"));
         }
         Ok(next)
     }
@@ -320,6 +421,17 @@ impl CursorStore {
         sink: u64,
         expected: Option<u64>,
         position: CursorPosition,
+    ) -> io::Result<CursorCheckpoint> {
+        self.advance_when(token, sink, expected, position, vec![])
+    }
+    /// 写入时核对令牌和游标版本，并比较调用方提供的条件。发布会话在此传入必需集合的修改版本。
+    pub(crate) fn advance_when(
+        &self,
+        token: &PublisherToken,
+        sink: u64,
+        expected: Option<u64>,
+        position: CursorPosition,
+        guards: Vec<Value>,
     ) -> io::Result<CursorCheckpoint> {
         if token.namespace != self.namespace
             || token.is_locally_invalidated()
@@ -367,6 +479,7 @@ impl CursorStore {
             generation,
         };
         let mut comparisons = token_compares(token);
+        comparisons.extend(guards);
         comparisons.push(version_compare(&key, revision));
         let result = self
             .client

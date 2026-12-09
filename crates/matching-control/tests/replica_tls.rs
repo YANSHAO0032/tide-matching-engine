@@ -486,6 +486,33 @@ fn control_owner_verification_renews_authenticated_writer_and_fails_after_revoke
             Duration::from_secs(3),
         )
         .unwrap();
+        let record = WalRecord {
+            cluster_id: identity.cluster_id,
+            shard_id: identity.shard_id,
+            epoch: identity.epoch,
+            flags: 0,
+            shard_seq: 1,
+            command_id: 1,
+            engine_time: 0,
+            payload: vec![1],
+        };
+        // 集群、分片或纪元任一项不匹配，都应在本地追加前拒绝。
+        for (cluster_id, shard_id, epoch) in [
+            (193, identity.shard_id, identity.epoch),
+            (identity.cluster_id, 193, identity.epoch),
+            (identity.cluster_id, identity.shard_id, 0),
+        ] {
+            let wrong = WalRecord {
+                cluster_id,
+                shard_id,
+                epoch,
+                ..record.clone()
+            };
+            assert_eq!(
+                appender.append(&wrong).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
         let until = Instant::now() + Duration::from_secs(7);
         while Instant::now() < until {
             appender.verify_control_owner(identity.epoch).unwrap();
@@ -498,6 +525,8 @@ fn control_owner_verification_renews_authenticated_writer_and_fails_after_revoke
         .set("Content-Type", "application/json")
         .send_string(&serde_json::json!({"ID":identity.lease_id.to_string()}).to_string())
         .unwrap();
+        // 此前的核验已经成功，直接调用追加入口仍须重新验证写权。NoWrite 在任何本地写入时令测试失败。
+        assert!(appender.append(&record).is_err());
         let mut next = log.acquire_bound(30, OTHER).unwrap();
         assert!(next.epoch() > identity.epoch);
         assert!(appender.verify_control_owner(identity.epoch).is_err());

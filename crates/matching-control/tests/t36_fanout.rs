@@ -395,6 +395,7 @@ fn owner_restart_after_one_real_ack_finishes_without_duplicate_cancels() {
         MarketId(2),
         &[a.handle(), b.handle()],
         &[(1, USER.0, 4006), (4, USER.0, 4006), (5, USER.0, 4006)],
+        false,
         || {},
     );
     assert_eq!((barrier(&a), barrier(&b)), (prefix_a, prefix_b));
