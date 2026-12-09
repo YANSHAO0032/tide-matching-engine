@@ -18,9 +18,9 @@ pub mod cancel_replace;
 pub mod command_event;
 /// 正式命令的持久化编码。
 pub mod command_wal_codec;
-/// 事件摘要使用的规范编码。
+/// 事件摘要与发布日志共用的规范编码。
 mod event_digest;
-/// 导出事件摘要编码入口。
+/// 编码单条业务事件的完整身份与载荷。
 pub use event_digest::encode_event_for_hash;
 /// 订单、成交、资金和市场状态等业务事件载荷。
 pub mod engine_event;

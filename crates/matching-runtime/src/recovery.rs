@@ -1,4 +1,4 @@
-//! 从持久化前缀恢复命令、快照及行情重放状态。
+//! 从持久前缀重建分片状态及行情，并为复制分片提供业务事件日志的恢复入口。
 use matching_domain::{CommandEnvelope, decode_wal_command};
 use std::{io, path::Path};
 
@@ -14,6 +14,22 @@ pub struct ReplayCheckpoint {
     /// 状态编码容量上限。
     pub max_state_bytes: usize,
 }
+
+/// 单个分片工作线程持有的事件日志写入端，按已提交命令的顺序登记原序事件。
+pub trait CommittedEventOutput: Send {
+    /// 返回绑定的集群、分片和主写者纪元。运行时在启动工作线程前与复制写入器的身份核对。
+    fn identity(&self) -> (matching_domain::ClusterId, matching_domain::ShardId, u64);
+    /// 返回按当前积压量还能接纳的首次执行命令数，供单写者在分配序号前限制本组大小。
+    fn available_slots(&self) -> io::Result<u64>;
+    /// 当前发布准入位，由发布服务在背压、失权或故障时关闭。
+    fn health(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool>;
+    /// 按连续命令序号持久登记一次提交。空事件同样占一个命令位置。
+    fn append(&mut self, seq: u64, events: &[matching_domain::EventEnvelope]) -> io::Result<()>;
+}
+
+/// 接任后的单次发布恢复。此时认证复制线程已续持主租约，分片仍未对外提供服务。
+pub type EventOutputRecovery =
+    Box<dyn FnOnce(&SnapshotReplayResult) -> io::Result<Box<dyn CommittedEventOutput>> + Send>;
 
 /// 由可信外围协调接任的权威前缀、业务重放和认证复制。
 ///
@@ -42,6 +58,10 @@ pub trait ReplicatedRecoveryCoordinator {
     ) -> io::Result<SnapshotRecoveryRecords>;
     /// 核验重放镜像及有序事件。认证恢复可以先补齐落后的本地前缀，但裁去超前尾部和恢复备机复制都须等此检查通过。
     fn verify_replay(&mut self, replay: &SnapshotReplayResult) -> io::Result<()>;
+    /// 提取日志及游标的恢复操作。运行时在复制线程开始续租后、创建分片前执行。
+    fn take_event_recovery(&mut self) -> io::Result<Option<EventOutputRecovery>> {
+        Ok(None)
+    }
     /// 重放核验后协调本地 WAL；默认只接受与权威水位完全一致的本地前缀。
     fn reconcile_local(
         &mut self,
@@ -85,7 +105,7 @@ pub struct SnapshotReplayResult {
     pub executions: Vec<crate::FormalExecution>,
     /// 后续已提交命令按原序生成的事件摘要。
     pub event_hash: [u8; 32],
-    /// 完整创世事件的可续写摘要状态；不作为快照持久载荷。
+    /// 本次重放所覆盖事件的可续写摘要。认证复制只续用从创世重放得到的摘要。
     pub(crate) event_hasher: crate::EventHasher,
 }
 

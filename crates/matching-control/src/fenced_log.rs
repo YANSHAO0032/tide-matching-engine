@@ -298,6 +298,19 @@ impl FencedLog {
             shard,
         })
     }
+    /// 在相同的集群和分片下打开持久发布游标，复用已绑定的 etcd 客户端。
+    pub fn cursor_store(&self) -> crate::CursorStore {
+        let namespace = self
+            .namespace
+            .strip_suffix("/fenced-log")
+            .expect("写权路径具有固定后缀");
+        crate::CursorStore::from_namespace(
+            self.client.clone(),
+            namespace.to_owned(),
+            self.cluster,
+            self.shard,
+        )
+    }
     fn owner(&self) -> String {
         format!("{}/owner", self.namespace)
     }
@@ -833,7 +846,14 @@ impl FencedLogWriter {
         through: u64,
         deadline: std::time::Instant,
     ) -> io::Result<()> {
-        self.verify_bound_lease(deadline)?;
+        self.complete_promotion_operation(source_epoch, through)?(deadline)
+    }
+    /// 在写者移入续租线程前准备一次性操作；执行删除时仍由同一事务比较租约、纪元、证书和来源全值。
+    pub(crate) fn complete_promotion_operation(
+        &self,
+        source_epoch: u64,
+        through: u64,
+    ) -> io::Result<impl FnOnce(std::time::Instant) -> io::Result<()> + Send + use<>> {
         let key = PromotionClaim::key(&self.log);
         let claim = PromotionClaim {
             source_epoch,
@@ -844,16 +864,17 @@ impl FencedLogWriter {
         let mut checks = self.comparisons();
         checks.push(compare_value(&key, &claim.bytes(self.epoch)));
         let delete = json!({"request_delete_range":{"key":STANDARD.encode(&key)}});
-        if self
-            .log
-            .client
-            .constrained_by(deadline)?
-            .transaction(checks, vec![delete])?
-            .is_none()
-        {
-            return Err(corrupt("晋升来源资格或主写权已变化"));
-        }
-        check_deadline(Some(deadline))
+        let client = self.log.client.clone();
+        Ok(move |deadline| {
+            if client
+                .constrained_by(deadline)?
+                .transaction(checks, vec![delete])?
+                .is_none()
+            {
+                return Err(corrupt("晋升来源资格或主写权已变化"));
+            }
+            check_deadline(Some(deadline))
+        })
     }
     /// 以证书绑定写权核验完整权威前缀，并将缺失后缀补齐到独占本地 WAL。
     ///
@@ -1612,12 +1633,14 @@ impl FencedLogWriter {
             lease_id: self.lease,
         }
     }
-    /// 构造可供准入线程使用的只读凭据。每次都通过 etcd 核对绑定的租约、纪元和证书。
-    /// 凭据不能续租或推进水位；持有副本不会延长主节点写权。
+    /// 构造分片准入凭据。验权时通过 etcd 核对绑定的租约、纪元和证书。
+    /// 启动仅复制模式时，凭据还可在同一主租约下登记模式键。持有副本不会延长写权。
     pub(crate) fn ingress_owner(
         &self,
         timeout: std::time::Duration,
     ) -> matching_persistence::PrimaryWriteFence {
+        let primary = self.comparisons();
+        let store = self.log.cursor_store();
         let identity = self.replica_identity();
         let log = self.log.clone();
         let certificate = if self.invalidated {
@@ -1639,6 +1662,9 @@ impl FencedLogWriter {
                 log.verify_bound_replica_writer(identity, certificate, deadline)
             },
         )
+        .with_replication_only_claim(move || {
+            store.claim_replication_only(identity.lease_id, &primary)
+        })
     }
     /// 返回已经持久分配的写者纪元。
     pub fn epoch(&self) -> u64 {
@@ -1651,6 +1677,17 @@ impl FencedLogWriter {
     /// 返回外围续租循环的间隔；续租失败仍须立即停止写入。
     pub(crate) fn renewal_interval(&self) -> std::time::Duration {
         self.ttl / 3
+    }
+    /// 为发布事务提供同一控制存储及其证书绑定写权条件。
+    pub(crate) fn publication_authority(&self) -> io::Result<(crate::CursorStore, Vec<Value>)> {
+        self.promotion_certificate()?;
+        if self.invalidated {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "主写者已失权",
+            ));
+        }
+        Ok((self.log.cursor_store(), self.comparisons()))
     }
     fn comparisons(&self) -> Vec<Value> {
         let mut checks = vec![

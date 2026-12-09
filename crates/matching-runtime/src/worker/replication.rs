@@ -57,7 +57,7 @@ pub(super) struct PlannedReply {
     pub(super) result: Result<FormalExecution, FormalError>,
     /// 本请求执行后候选的最后应用序号。即使去重返回历史序号，此回复也须等待此前缀提交。
     pub(super) after: u64,
-    /// 仅复制模式保留首次执行的命令，用于重建部分提交的候选。
+    /// 复制分片保留首次执行的命令，以便备机只确认组内前缀时重建该段候选状态。
     pub(super) command: Option<CommandEnvelope>,
 }
 
@@ -118,7 +118,7 @@ impl PendingFormalBatch {
     }
 }
 
-/// 按写入器配置登记提交前缀的摘要，再安装状态，并依请求顺序交付结果和事件。
+/// 按写入器配置登记提交前缀的摘要并安装状态。启用发布时，先按序将首次执行的事件批写入日志，再按请求顺序回复。
 fn install_committed(
     gate: &mut LocalDurableCommit,
     context: FormalGroupContext<'_>,
@@ -174,6 +174,20 @@ fn install_committed(
                 .is_some_and(|state| state.shard_kill_active),
             Ordering::Release,
         );
+    }
+    if let Some(output) = &mut gate.event_output {
+        for planned in &replies {
+            if let Ok(execution) = &planned.result
+                && !execution.deduplicated
+            {
+                wal_or_halt(
+                    output.append(execution.seq, &execution.events),
+                    DiagnosticKind::EventJournal,
+                    Some(execution.command_id),
+                    Some(execution.seq),
+                );
+            }
+        }
     }
     for PlannedReply { reply, result, .. } in replies {
         if let Some(metrics) = context.metrics {
@@ -267,6 +281,46 @@ mod tests {
         }
     }
 
+    /// 记录提交后进入日志的命令及原序事件，用于核对主备部分确认和去重边界。
+    struct ObservedJournal {
+        /// 剩余可接收的命令数，消费到零时模拟慢消费者背压。
+        slots: u64,
+        /// 该测试入口绑定的集群及分片。
+        identity: (ClusterId, ShardId),
+        /// 测试线程可手动切换的发布准入位，追加耗尽容量时也会关闭。
+        ready: Arc<AtomicBool>,
+        /// 分片单写者送达的批次，接收端独立核对其内容。
+        batches: SyncSender<(u64, Vec<matching_domain::EventEnvelope>)>,
+    }
+
+    impl crate::CommittedEventOutput for ObservedJournal {
+        fn identity(&self) -> (ClusterId, ShardId, u64) {
+            (self.identity.0, self.identity.1, 7)
+        }
+        fn available_slots(&self) -> io::Result<u64> {
+            Ok(self.slots)
+        }
+        fn health(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.ready)
+        }
+        fn append(
+            &mut self,
+            seq: u64,
+            events: &[matching_domain::EventEnvelope],
+        ) -> io::Result<()> {
+            self.slots = self
+                .slots
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("测试发布队列已满"))?;
+            if self.slots == 0 {
+                self.ready.store(false, Ordering::Release);
+            }
+            self.batches
+                .try_send((seq, events.to_vec()))
+                .map_err(io::Error::other)
+        }
+    }
+
     fn command(id: u64) -> CommandEnvelope {
         CommandEnvelope {
             command_id: CommandId(u128::from(id)),
@@ -310,59 +364,19 @@ mod tests {
         let wait = Duration::from_secs(5);
         let owner = Arc::new(AtomicBool::new(true));
         let append_count = Arc::new(AtomicU64::new(0));
-        let appender = OwnerProbe {
-            owner: owner.clone(),
-            append_count: append_count.clone(),
-            ack: None,
+        let (batches, committed) = sync_channel(4);
+        let ready = Arc::new(AtomicBool::new(true));
+        let output = ObservedJournal {
+            slots: u64::MAX,
+            identity: (ClusterId(238), ShardId(38)),
+            ready: ready.clone(),
+            batches,
         };
-        let mut batcher = DurableBatcher::new_with_config(
-            appender,
-            DurabilityConfig {
-                profile: Profile::Production,
-                mode: DurabilityMode::GroupCommit {
-                    max_batch: 1,
-                    max_delay_micros: 100,
-                },
-                replication: ReplicationMode::StandbyDurable,
-                crash_recovery_required: true,
-                ha_enabled: true,
-                allow_data_loss_on_failover: false,
-            },
-            7,
-        )
-        .unwrap();
-        batcher.set_standby_available(true);
-        let place = PlaceSupportConfig::empty_for_migration(
-            matching_risk::RiskKeySet::new(1, []).unwrap(),
-            crate::PlaceLimits {
-                active_orders: 4,
-                terminal_history: 4,
-                client_id_bytes: 8,
-            },
-        )
-        .unwrap();
-        let mut shard = Shard::start_inner(
-            ShardId(38),
+        let mut shard = start_probe(
             ClusterId(238),
-            RouteTable::new([]).unwrap(),
-            vec![],
-            ShardConfig::default(),
-            Some(ReservationRegistry::new([]).unwrap()),
-            (
-                LogicalTime::new(0),
-                IdempotencyConfig::default(),
-                7,
-                8,
-                Some(place),
-                Some(LocalDurableCommit {
-                    pending_replication: None,
-                    event_hasher: None,
-                    batcher: batcher.into_boxed(),
-                    epoch: 7,
-                    group: Some((1, 100)),
-                    _wal_lease: None,
-                }),
-            ),
+            owner.clone(),
+            append_count.clone(),
+            Some(Box::new(output)),
         )
         .unwrap();
         let handle = shard.handle();
@@ -405,6 +419,27 @@ mod tests {
                 .unwrap()
                 .deduplicated
         );
+        assert_eq!(committed.try_recv().unwrap(), (1, first.events));
+        assert!(committed.try_recv().is_err());
+        let (entered, blocked) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        handle.block_for_test(entered, resume).unwrap();
+        blocked.recv_timeout(wait).unwrap();
+        let waiting = admitted(|| handle.submit_command(command(1)));
+        ready.store(false, Ordering::Release);
+        assert!(!health.ready());
+        assert!(matches!(
+            handle.submit_command(command(1)),
+            Err(ShardError::Busy)
+        ));
+        release.send(()).unwrap();
+        assert_eq!(
+            waiting.recv_timeout(wait).unwrap().unwrap_err(),
+            FormalError::Rejected(RejectReason::EngineBusy)
+        );
+        assert_eq!(append_count.load(Ordering::Acquire), 1);
+        ready.store(true, Ordering::Release);
+        assert!(health.ready());
         let (entered, blocked) = sync_channel(1);
         let (release, resume) = sync_channel(1);
         handle.block_for_test(entered, resume).unwrap();
@@ -437,8 +472,144 @@ mod tests {
         shard.shutdown(wait).unwrap();
     }
 
+    /// 启动带可观察主写权和发布配置的认证分片。
+    fn start_probe(
+        cluster: ClusterId,
+        owner: Arc<AtomicBool>,
+        append_count: Arc<AtomicU64>,
+        event_output: Option<Box<dyn crate::CommittedEventOutput>>,
+    ) -> Result<Shard, ShardError> {
+        let appender = OwnerProbe {
+            cluster,
+            owner,
+            append_count,
+            ack: None,
+        };
+        let mut batcher = DurableBatcher::new_with_config(
+            appender,
+            DurabilityConfig {
+                profile: Profile::Production,
+                mode: DurabilityMode::GroupCommit {
+                    max_batch: 8,
+                    max_delay_micros: 1000,
+                },
+                replication: ReplicationMode::StandbyDurable,
+                crash_recovery_required: true,
+                ha_enabled: true,
+                allow_data_loss_on_failover: false,
+            },
+            7,
+        )
+        .unwrap();
+        batcher.set_standby_available(true);
+        let place = PlaceSupportConfig::empty_for_migration(
+            matching_risk::RiskKeySet::new(1, []).unwrap(),
+            crate::PlaceLimits {
+                active_orders: 4,
+                terminal_history: 4,
+                client_id_bytes: 8,
+            },
+        )
+        .unwrap();
+        Shard::start_inner(
+            ShardId(38),
+            cluster,
+            RouteTable::new([]).unwrap(),
+            vec![],
+            ShardConfig::default(),
+            Some(ReservationRegistry::new([]).unwrap()),
+            (
+                LogicalTime::new(0),
+                IdempotencyConfig::default(),
+                7,
+                8,
+                Some(place),
+                Some(LocalDurableCommit {
+                    pending_replication: None,
+                    event_output,
+                    event_hasher: None,
+                    batcher: batcher.into_boxed(),
+                    epoch: 7,
+                    group: Some((8, 1000)),
+                    _wal_lease: None,
+                }),
+            ),
+        )
+    }
+
+    #[test]
+    fn group_closes_at_journal_capacity_before_assigning_more_sequences() {
+        let wait = Duration::from_secs(5);
+        let count = Arc::new(AtomicU64::new(0));
+        let (batches, committed) = sync_channel(1);
+        let output = ObservedJournal {
+            slots: 1,
+            identity: (ClusterId(249), ShardId(38)),
+            ready: Arc::new(AtomicBool::new(true)),
+            batches,
+        };
+        let mut shard = start_probe(
+            ClusterId(249),
+            Arc::new(AtomicBool::new(true)),
+            count.clone(),
+            Some(Box::new(output)),
+        )
+        .unwrap();
+        let handle = shard.handle();
+        let (entered, blocked) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        handle.block_for_test(entered, resume).unwrap();
+        blocked.recv_timeout(wait).unwrap();
+        let first = admitted(|| handle.submit_command(command(1)));
+        let later = [2, 3, 4].map(|id| admitted(|| handle.submit_command(command(id))));
+        release.send(()).unwrap();
+        let first = first.recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(committed.try_recv().unwrap(), (1, first.events));
+        for reply in later {
+            assert_eq!(
+                reply.recv_timeout(wait).unwrap().unwrap_err(),
+                FormalError::Rejected(RejectReason::EngineBusy)
+            );
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert!(handle.observation().thread_running);
+        shard.shutdown(wait).unwrap();
+    }
+
+    #[test]
+    fn start_requires_configured_healthy_journal_for_the_same_writer() {
+        let owner = Arc::new(AtomicBool::new(true));
+        let count = Arc::new(AtomicU64::new(0));
+        assert!(matches!(
+            start_probe(ClusterId(239), owner.clone(), count.clone(), None),
+            Err(ShardError::InvalidConfig)
+        ));
+        for (shard, healthy) in [(ShardId(37), true), (ShardId(38), false)] {
+            let (batches, _received) = sync_channel(1);
+            let output = ObservedJournal {
+                slots: u64::MAX,
+                identity: (ClusterId(239), shard),
+                ready: Arc::new(AtomicBool::new(healthy)),
+                batches,
+            };
+            assert!(matches!(
+                start_probe(
+                    ClusterId(239),
+                    owner.clone(),
+                    count.clone(),
+                    Some(Box::new(output))
+                ),
+                Err(ShardError::InvalidConfig)
+            ));
+        }
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
     /// 入口和出队检查读取同一可撤销写权，复制健康报告始终保持就绪。
     struct OwnerProbe {
+        /// 本例独占的测试集群。
+        cluster: ClusterId,
         /// 测试权威当前是否仍承认纪元 7。
         owner: Arc<AtomicBool>,
         /// 统计实际进入 WAL 追加接口的记录数。
@@ -450,18 +621,21 @@ mod tests {
     impl DurableAppender for OwnerProbe {
         fn primary_write_fence(&self) -> Option<matching_persistence::PrimaryWriteFence> {
             let owner = self.owner.clone();
-            Some(matching_persistence::PrimaryWriteFence::new(
-                238,
-                38,
-                7,
-                move || {
-                    if owner.load(Ordering::Acquire) {
-                        Ok(())
-                    } else {
-                        Err(io::Error::from(io::ErrorKind::PermissionDenied))
-                    }
-                },
-            ))
+            Some(
+                matching_persistence::PrimaryWriteFence::new(
+                    self.cluster.get(),
+                    38,
+                    7,
+                    move || {
+                        if owner.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                        }
+                    },
+                )
+                .with_replication_only_claim(|| Err(io::Error::other("测试分片要求持久发布"))),
+            )
         }
         fn would_rotate(&self, _: &WalRecord) -> io::Result<bool> {
             Ok(false)
@@ -492,6 +666,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let through = Arc::new(AtomicU64::new(u64::from(partial_on_sync)));
         let healthy = Arc::new(AtomicBool::new(true));
+        let (batches, committed) = sync_channel(2);
         let (syncing, entered) = sync_channel(1);
         let (release, synced) = sync_channel(1);
         let (checkpointing, observed_checkpoint) = sync_channel(1);
@@ -545,6 +720,12 @@ mod tests {
                 Some(place),
                 Some(LocalDurableCommit {
                     pending_replication: None,
+                    event_output: Some(Box::new(ObservedJournal {
+                        slots: u64::MAX,
+                        identity: (ClusterId(237), ShardId(37)),
+                        ready: Arc::new(AtomicBool::new(true)),
+                        batches,
+                    })),
                     event_hasher: Some(crate::EventHasher::new()),
                     batcher: batcher.into_boxed(),
                     epoch: 7,
@@ -581,6 +762,10 @@ mod tests {
             handle.submit_command(command(4)),
             Err(ShardError::ReplicationUnavailable)
         ));
+        assert!(matches!(
+            committed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         allow_checkpoint.send(()).unwrap();
         if partial_on_sync {
             assert_eq!(
@@ -588,7 +773,13 @@ mod tests {
                 1
             );
         }
-        assert_eq!(first.recv_timeout(wait).unwrap().unwrap().seq, 1);
+        let first = first.recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(committed.try_recv().unwrap(), (1, first.events));
+        assert!(matches!(
+            committed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         let current = admitted(|| handle.take_snapshot(46))
             .recv_timeout(wait)
             .unwrap()
@@ -622,7 +813,9 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
         through.store(2, Ordering::Release);
-        assert_eq!(second.recv_timeout(wait).unwrap().unwrap().seq, 2);
+        let second = second.recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(committed.try_recv().unwrap(), (2, second.events));
         // 此时复制滞后已归零，健康窗口通过后才可恢复变更准入。
         assert!(handle.replication_blocked());
         healthy.store(true, Ordering::Release);

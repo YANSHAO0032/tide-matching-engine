@@ -17,7 +17,7 @@ pub enum PromotionRole {
     Standby,
     /// 已取得新纪元并采纳原备节点的持久前缀，尚未开放写入。
     Promoting,
-    /// 重放、摘要及替换备节点核验通过，持有主写权。
+    /// 替换备机和重放摘要已核验，事件已补发，当前仍持有主写权。路由及发布健康由分片单独报告。
     Primary,
     /// 晋升失败、分片停止或写权丢失。
     Blocked,
@@ -42,6 +42,8 @@ pub struct PromotionConfig<'a> {
     pub group_commit: (usize, u64),
     /// 独立影子重放的末端序号、状态摘要、累计有序事件哈希及状态编码字节上限。末端序号须等于原备机持久水位。
     pub shadow: ReplayCheckpoint,
+    /// 本机事件日志目录、积压命令上限、检查点间隔、发布租期和日志保留期。
+    pub publication: crate::PublicationConfig,
     /// 单个复制帧的字节数上限。
     pub max_frame: usize,
     /// 每个恢复阶段用于控制存储和复制通信的超时时长。
@@ -161,7 +163,7 @@ impl ManualPromotion {
         Ok(identity)
     }
     /// 严格核对替换备机、持久历史摘要和原备机末端双摘要；成功后启动路由仍暂停的分片。
-    /// 完整服务的发布恢复与路由开放由外围继续协调。
+    /// 从已验证前缀重建事件日志，并从持久游标补发后才交还分片。路由开放由外围协调。
     pub fn complete(
         &mut self,
         config: PromotionConfig<'_>,
@@ -193,7 +195,8 @@ impl ManualPromotion {
             config.max_frame,
             config.timeout,
         )?
-        .with_promoted_prefix(previous, config.shadow);
+        .with_promoted_prefix(previous, config.shadow)
+        .with_publication(config.publication)?;
         if let Some(connect) = self.reconnect.take() {
             recovery = recovery.with_reconnect(connect);
         }

@@ -1,5 +1,7 @@
 # Matching Engine Engineering Rules v6
 
+> 2026-12-08 用户授权验收 T39 的字段注释、实现说明、流程图和公式，全部通过后提交并推送开发分支 `feature-t39-publisher-cursor`。交付记录见[唯一交接](assignment/SESSION_HANDOFF.md)。
+
 > 2026-12-08 用户授权复核 T38 字段注释、实现文档、流程图和公式，验收通过后提交并推送开发分支 `feature-t38-role-fencing-promotion`。提交号和远端核验结果见唯一交接。
 
 > 2026-12-07 用户授权在原 IDEA 目录完成 T38 角色、主写权隔离和人工晋升。基线为 T37 交付提交 `aa64407`，本次在 `feature-t38-role-fencing-promotion` 本地验收。提交、推送和后续任务须另获授权。
@@ -24,7 +26,7 @@
 
 ## 角色与授权边界
 
-当前采用直接实现和 Code Review 模式。T38 的授权包括分支创建、实现、文档、本地验收、唯一交接，以及验收通过后提交并推送同名开发分支。
+当前采用直接实现和 Code Review 模式。T39 授权包括在原 IDEA 目录创建 feature-t39-publisher-cursor、实现、文档、本地验收及唯一交接。用户已授权在复核通过后提交并推送同名开发分支。
 
 - 可按当前任务规格新增、修改 Rust 行为、接口、注释和测试；保留用户已有改动。
 - 仍须完成失败原子性、数值约束、独立参考模型与 gate，不以弱化测试或 lint 换取通过。
@@ -46,7 +48,7 @@ T08 覆盖 visible/hidden/total 守恒、仅 visible depth、maker 补量时新 
 1. 本文件及 [CODEX_GUIDANCE_RULES.md](assignment/CODEX_GUIDANCE_RULES.md)。
 2. [SESSION_HANDOFF.md](assignment/SESSION_HANDOFF.md)，它是唯一交接摘要。
 3. [v6 规格](assignment/rust_cex_matching_engine_development_spec_v6.md) 的 §29.3、§54、§55.6、§73 和 §77。订单语义、数值、保护及确定性回归仍遵循 §6.5、§8–§17、§26、§45–§46、§55.2–§55.4、§58、§63–§64 和 Appendix E。保留 §54 不变量 1–13、16–18、26、28–30、49–52、54–56 的适用验证。迁移的预留状态、账户资金边界及 §54.53 按 §18、§27 和已接入的资金路径核对。
-4. [T38 任务书](assignment/tasks/T38_P13_role_fencing_promotion.md)、[执行计划](assignment/T38_EXECUTION_PLAN.md)、v6 §37.1–§37.8、§55.9、§59、§74 及唯一交接中的裁定。复制、写权和恢复前提见[控制存储说明](docs/control_store.md)。
+4. 当前读取 [T39 任务书](assignment/tasks/T39_P13_publisher_cursor.md)、[发布执行计划](assignment/T39_EXECUTION_PLAN.md)、v6 §35、§37.6、§55.9、§74 和[事件发布说明](docs/event_publication.md)。前置写权与晋升参见 [T38 任务书](assignment/tasks/T38_P13_role_fencing_promotion.md)、[执行计划](assignment/T38_EXECUTION_PLAN.md)、v6 §37.1–§37.8、§55.9、§59、§74 及唯一交接中的裁定。复制、写权和恢复前提见[控制存储说明](docs/control_store.md)。
 5. 当前相关源码、配置、测试、git status 和 git diff；新增未跟踪文件也必须读取。
 
 任务索引在 [assignment/README.md](assignment/README.md)，不是 `assignment/tasks/README.md`。当前 assignment 被 Git 忽略；不能假定它已提交或在新 clone 中存在。资料缺失时明确记录，不凭记忆重建仓库完成状态，不另建第二份权威 handoff。

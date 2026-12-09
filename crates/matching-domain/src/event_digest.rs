@@ -1,4 +1,4 @@
-//! 用于确定性事件摘要的版本化规范编码。
+//! 事件摘要、本地事件日志和持久收件箱共用的规范编码。
 use crate::{
     AmendedQuantity, EngineEvent, EventEnvelope, OrderRemaining, Price, Side,
     snapshot_wire::{SnapshotEncoder, SnapshotWireError},
@@ -6,7 +6,7 @@ use crate::{
 
 /// 将事件身份和完整载荷写为带长度前缀的大端编码；失败不改变外层编码器。
 ///
-/// 此格式用于摘要比较，不是对外事件发布协议。
+/// 事件摘要按原序累积这些字节。日志逐帧保存同一份编码，消费者收件箱据此核对重发内容。
 pub fn encode_event_for_hash(
     writer: &mut SnapshotEncoder,
     event: &EventEnvelope,

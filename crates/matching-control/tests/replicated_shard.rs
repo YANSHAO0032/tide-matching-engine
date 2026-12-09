@@ -149,59 +149,97 @@ fn signed_limit_command(
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_commits_only_after_authenticated_standby_wal() {
-    run_shard_with_replication(false, false, false, false, false, false);
+    run_shard_with_replication(ReplicationCase::Normal);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_stops_when_writer_lease_is_revoked_during_standby_sync() {
-    run_shard_with_replication(true, false, false, false, false, false);
+    run_shard_with_replication(ReplicationCase::RevokePrimary);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_recovery_rejects_bad_digest_before_replica_resume() {
-    run_shard_with_replication(false, true, false, false, false, false);
+    run_shard_with_replication(ReplicationCase::BadDigest);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_recovers_committed_tail_after_digest_write_failure() {
-    run_shard_with_replication(false, false, true, false, false, false);
+    run_shard_with_replication(ReplicationCase::LagDigest);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_recovers_first_commit_without_digest_checkpoint() {
-    run_shard_with_replication(false, false, false, true, false, false);
+    run_shard_with_replication(ReplicationCase::FirstDigestFailure);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_discards_local_tail_not_synced_by_standby() {
-    run_shard_with_replication(false, false, false, false, true, false);
+    run_shard_with_replication(ReplicationCase::LocalAhead);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn bad_replay_digest_preserves_local_ahead_wal() {
-    run_shard_with_replication(false, true, false, false, true, false);
+    run_shard_with_replication(ReplicationCase::CorruptLocalAhead);
 }
 
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn shard_recovers_when_local_wal_is_behind_authority() {
-    run_shard_with_replication(false, false, true, false, false, true);
+    run_shard_with_replication(ReplicationCase::LocalBehind);
 }
 
-fn run_shard_with_replication(
-    revoke_during_sync: bool,
-    bad_digest: bool,
-    lag_digest: bool,
-    first_digest_failure: bool,
-    local_ahead: bool,
-    local_behind: bool,
-) {
+#[test]
+#[ignore = "需要独立本地 etcd 测试集群"]
+fn authenticated_primary_journals_after_commit_and_blocks_on_publisher_loss() {
+    run_shard_with_replication(ReplicationCase::RevokePublisher);
+}
+
+/// 每次测试使用的完整复制与接任场景。
+#[derive(PartialEq, Eq)]
+enum ReplicationCase {
+    /// 连续提交成功，随后正常接任。
+    Normal,
+    /// 备机同步时撤销主写权。
+    RevokePrimary,
+    /// 权威给出的状态摘要与重放不符。
+    BadDigest,
+    /// 后一条命令已提交但摘要登记失败。
+    LagDigest,
+    /// 首条命令已提交但摘要登记失败。
+    FirstDigestFailure,
+    /// 主机 WAL 有未提交的尾部。
+    LocalAhead,
+    /// 本地尾部超前，且恢复时摘要不符。
+    CorruptLocalAhead,
+    /// 已登记的权威前缀比本机 WAL 长。
+    LocalBehind,
+    /// 真实发布者在首条已提交事件获持久确认后单独失去租约。
+    RevokePublisher,
+}
+
+fn run_shard_with_replication(case: ReplicationCase) {
+    let revoke_during_sync = case == ReplicationCase::RevokePrimary;
+    let bad_digest = matches!(
+        case,
+        ReplicationCase::BadDigest | ReplicationCase::CorruptLocalAhead
+    );
+    let lag_digest = matches!(
+        case,
+        ReplicationCase::LagDigest | ReplicationCase::LocalBehind
+    );
+    let first_digest_failure = case == ReplicationCase::FirstDigestFailure;
+    let local_ahead = matches!(
+        case,
+        ReplicationCase::LocalAhead | ReplicationCase::CorruptLocalAhead
+    );
+    let local_behind = case == ReplicationCase::LocalBehind;
+    let publish = case == ReplicationCase::RevokePublisher;
     struct DigestFault<A> {
         /// 被测试包装器持有的实际持久化组件。
         inner: A,
@@ -308,7 +346,9 @@ fn run_shard_with_replication(
     let client = EtcdClient::new(endpoints, Duration::from_secs(3), true).unwrap();
     let trade_crash = std::env::var_os("TIDE_T34_SHARD_TRADE").is_some();
     let lost_reply = std::env::var_os("TIDE_T34_LOST_REPLY").is_some();
-    let cluster = ClusterId(if lost_reply {
+    let cluster = ClusterId(if publish {
+        139
+    } else if lost_reply {
         123
     } else if trade_crash {
         122
@@ -333,13 +373,12 @@ fn run_shard_with_replication(
     });
     let shard_id = ShardId(112);
     let market = MarketId(113);
-    let log = FencedLog::new(
-        client.clone(),
-        &format!("/tide-test/replicated-shard/{}-{stamp}", std::process::id()),
-        cluster,
-        shard_id,
-    )
-    .unwrap();
+    let namespace = format!("/tide-test/replicated-shard/{}-{stamp}", std::process::id());
+    let log = FencedLog::new(client.clone(), &namespace, cluster, shard_id).unwrap();
+    let cursors = log.cursor_store();
+    if publish {
+        cursors.set_required_sinks(None, &[7]).unwrap();
+    }
     let client_cert = CLIENT_CERT;
     let server_cert = SERVER_CERT;
     let writer = log.acquire_bound(30, client_cert).unwrap();
@@ -462,7 +501,7 @@ fn run_shard_with_replication(
         )
         .unwrap()
         .require_route_authority();
-        let mut shard = Shard::start_replicated_group_place_support(
+        let mut shard = Shard::start_replicated_group_with_event_output(
             (shard_id, cluster),
             routes.clone(),
             vec![(market, QueuePriorityPolicy::try_new(100).unwrap())],
@@ -473,6 +512,13 @@ fn run_shard_with_replication(
                 (1, 1_000),
             ),
             |local| {
+                let output = if publish {
+                    let mut config = matching_control::PublicationConfig::new(root.join("events"));
+                    config.ttl_seconds = 3;
+                    Some(config.start_empty(&writer)?)
+                } else {
+                    None
+                };
                 ReplicatedAppender::new_authenticated(
                     local,
                     stream,
@@ -480,19 +526,29 @@ fn run_shard_with_replication(
                     32 * 1024 * 1024,
                     Duration::from_secs(5),
                 )
-                .map(|inner| DigestFault {
-                    inner,
-                    fail_seq: if first_digest_failure {
-                        Some(1)
-                    } else if lag_digest {
-                        Some(2)
-                    } else {
-                        None
-                    },
+                .map(|inner| {
+                    (
+                        DigestFault {
+                            inner,
+                            fail_seq: if first_digest_failure {
+                                Some(1)
+                            } else if lag_digest {
+                                Some(2)
+                            } else {
+                                None
+                            },
+                        },
+                        output,
+                    )
                 })
             },
         )
         .unwrap();
+        if case == ReplicationCase::Normal {
+            // 在役的仅复制分片不能被后台管理员静默切入要求持久发布的模式。
+            assert!(cursors.set_required_sinks(None, &[7]).is_err());
+            assert!(cursors.load_required_sinks().unwrap().is_none());
+        }
         let handle = shard.handle();
         let mut authority = EtcdRouteAuthority::create(
             client.clone(),
@@ -517,7 +573,7 @@ fn run_shard_with_replication(
                 scope: ShardCancelScope::Market { market_id: market },
             }),
         };
-        if std::env::var_os("TIDE_T34_SHARD_CRASH_MARKER").is_some() {
+        if publish || std::env::var_os("TIDE_T34_SHARD_CRASH_MARKER").is_some() {
             command = fee_update_command(1, market);
         }
         let end = deadline();
@@ -552,6 +608,9 @@ fn run_shard_with_replication(
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
         assert_eq!(log.committed().unwrap(), 0);
+        if publish {
+            assert!(cursors.load(7).unwrap().is_none());
+        }
         let receiver = if lost_reply {
             drop(receiver);
             None
@@ -668,6 +727,58 @@ fn run_shard_with_replication(
                 .unwrap();
             snapshot_writer.shutdown().unwrap();
             assert_eq!(log.committed().unwrap(), 1);
+            if publish {
+                let until = deadline();
+                loop {
+                    if let Some(checkpoint) = cursors.load(7).unwrap() {
+                        assert_eq!(
+                            checkpoint.position,
+                            matching_control::CursorPosition {
+                                shard_seq: 1,
+                                event_index: 0
+                            }
+                        );
+                        break;
+                    }
+                    assert!(Instant::now() < until, "已提交事件没有确认");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let health = matching_runtime::Health::new_primary(vec![handle.clone()]).unwrap();
+                for dep in [
+                    matching_runtime::HealthDependency::Recovery,
+                    matching_runtime::HealthDependency::Persistence,
+                    matching_runtime::HealthDependency::Control,
+                ] {
+                    health.set_healthy(dep, true);
+                }
+                assert!(health.ready());
+                // 只撤销当前发布者，保留主写权和备机连接，隔离准入关闭的原因。
+                let key = format!(
+                    "{namespace}/cluster/{:04x}/shard/{:04x}/publisher/owner",
+                    cluster.get(),
+                    shard_id.get()
+                );
+                let (_, owner) = client.get(key.as_bytes()).unwrap().unwrap();
+                let lease = i64::from_be_bytes(owner.try_into().unwrap());
+                let endpoints = std::env::var("TIDE_ETCD_TEST_ENDPOINTS").unwrap();
+                let endpoint = endpoints.split(',').next().unwrap();
+                ureq::post(&format!("{endpoint}/v3/lease/revoke"))
+                    .set("Content-Type", "application/json")
+                    .send_string(&serde_json::json!({"ID":lease.to_string()}).to_string())
+                    .unwrap();
+                let until = deadline();
+                while !handle.observation().publication_blocked {
+                    assert!(Instant::now() < until, "发布租约失效后仍允许写入");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!health.ready());
+                assert!(matches!(
+                    handle.submit_command(fee_update_command(2, market)),
+                    Err(ShardError::Busy)
+                ));
+                assert!(!handle.replication_blocked());
+                assert_eq!(log.committed().unwrap(), 1);
+            }
             if trade_crash {
                 let maker = signed_limit_command(2, market, matching_domain::Side::Sell);
                 let end = deadline();
@@ -935,6 +1046,15 @@ fn run_shard_with_replication(
                 )
             }
             .unwrap();
+            let recovery = if publish {
+                recovery
+                    .with_publication(matching_control::PublicationConfig::new(
+                        root.join("events"),
+                    ))
+                    .unwrap()
+            } else {
+                recovery
+            };
             let recovery = if first_digest_failure {
                 let tls_config = Arc::clone(&client_config);
                 recovery.with_reconnect(move |until| {

@@ -9,7 +9,8 @@ use std::{
 use url::{Host, Url};
 
 const MAX_KEY: usize = 1024;
-const MAX_VALUE: usize = 256 * 1024;
+/// 单键原始字节的读写上限。
+pub(crate) const MAX_VALUE: usize = 256 * 1024;
 const MAX_RESPONSE: u64 = 1024 * 1024;
 
 /// etcd 事务对目标键的前置条件。

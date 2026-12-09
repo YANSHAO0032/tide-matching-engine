@@ -32,7 +32,7 @@ pub struct Health {
     shards: Vec<crate::ShardHandle>,
     /// 已报告健康的恢复、持久化和控制依赖位，初始值为零。
     healthy: AtomicU8,
-    /// 串行化外围依赖更新与网关的最终准入检查、入队。分片复制状态由单写者独立发布。
+    /// 串行化外围依赖更新与网关的最终准入检查、入队。复制状态和事件发布准入位分别由分片和发布服务更新。
     admission: std::sync::Mutex<()>,
     /// 主节点模式为本地持久分片额外检查本机租约；复制分片在每次准入预检时均核验写权。
     require_primary: bool,
@@ -243,7 +243,8 @@ impl Health {
             if state.replication_blocked {
                 return Err(RejectReason::ReplicationUnavailable);
             }
-            ready &= state.thread_running
+            ready &= !state.publication_blocked
+                && state.thread_running
                 && !state.failed
                 && state.ingress_open
                 && state.route_ready

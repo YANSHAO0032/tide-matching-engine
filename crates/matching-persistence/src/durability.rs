@@ -144,7 +144,7 @@ impl CommitWatermark {
     }
 }
 
-/// 绑定集群、分片和主节点纪元的只读写权凭据。
+/// 绑定集群、分片和主节点纪元的写权核验及启动模式凭据。
 /// `check_identity` 在本地比较这三项，`verify` 匹配后再调用权威核验。
 #[derive(Clone)]
 pub struct PrimaryWriteFence {
@@ -154,6 +154,8 @@ pub struct PrimaryWriteFence {
     shard_id: u16,
     /// 取得租约时绑定的持久纪元。
     epoch: u64,
+    /// 可选的启动登记回调。认证写入器在主租约下登记仅复制模式，与首次配置必需消费者互斥。
+    claim_replication_only: Option<std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
     /// 向权威核对该写者的当前租约和证书绑定。
     verify_owner: std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
 }
@@ -171,8 +173,25 @@ impl PrimaryWriteFence {
             shard_id,
             epoch,
             verify_owner: std::sync::Arc::new(verify_owner),
+            claim_replication_only: None,
         }
     }
+    /// 绑定主写权下的启动模式事务，仅复制分片用它和管理员的首次发布配置互斥。
+    pub fn with_replication_only_claim(
+        mut self,
+        claim: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.claim_replication_only = Some(std::sync::Arc::new(claim));
+        self
+    }
+    /// 分片启动时若未提供发布端，就执行已绑定的模式登记并传回错误。未绑定回调时直接成功。
+    pub fn claim_replication_only(&self) -> io::Result<()> {
+        if let Some(claim) = &self.claim_replication_only {
+            claim()?;
+        }
+        Ok(())
+    }
+
     /// 仅检查记录属于本凭据，不读取租约；正式写入须另外向权威核验。
     pub fn check_identity(&self, cluster_id: u16, shard_id: u16, epoch: u64) -> io::Result<()> {
         if (self.cluster_id, self.shard_id, self.epoch) != (cluster_id, shard_id, epoch) {

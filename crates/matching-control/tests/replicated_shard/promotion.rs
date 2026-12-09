@@ -1,4 +1,4 @@
-//! 验证备机持久尾部晋升以及摘要失配时的关闭边界。
+//! 验证原备机持久前缀的晋升与事件补发，以及摘要不符、缺少必需消费者配置时的拒绝。
 use super::*;
 use matching_control::{ManualPromotion, PromotionConfig, PromotionRole};
 
@@ -12,6 +12,8 @@ fn former_standby_promotes_its_durable_unacknowledged_prefix() {
 enum Fault {
     /// 管理员指定了实际旧主纪元，来源备机却落后一个任期。
     StaleSource,
+    /// 双摘要正确但尚未配置必需消费者。
+    MissingSinks,
     /// 篡改独立影子状态摘要。
     State,
     /// 篡改独立有序事件哈希。
@@ -32,6 +34,12 @@ fn promotion_halts_on_state_or_event_divergence_or_extra_replica_tail() {
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn stale_standby_cannot_consume_epoch_or_adopt_its_own_shorter_floor() {
     role_swap(Some(Fault::StaleSource));
+}
+
+#[test]
+#[ignore = "需要独立本地 etcd 测试集群"]
+fn promotion_stays_blocked_when_publication_cannot_restore_required_sinks() {
+    role_swap(Some(Fault::MissingSinks));
 }
 
 fn role_swap(fault: Option<Fault>) {
@@ -59,6 +67,12 @@ fn role_swap(fault: Option<Fault>) {
     let shard = ShardId(14);
     let market = MarketId(3);
     let log = FencedLog::new(client.clone(), &format!("/{name}"), cluster, shard).unwrap();
+    let cursors =
+        matching_control::CursorStore::new(client.clone(), &format!("/{name}"), cluster, shard)
+            .unwrap();
+    if !matches!(fault, Some(Fault::MissingSinks)) {
+        cursors.set_required_sinks(None, &[7]).unwrap();
+    }
     let mut old = log.acquire_bound(30, CLIENT_CERT).unwrap();
     let before = old.replica_identity();
     let deadline = || Instant::now() + Duration::from_secs(8);
@@ -217,6 +231,19 @@ fn role_swap(fault: Option<Fault>) {
         promotion =
             promotion.with_reconnect(|_| Err(std::io::Error::other("本例的认证连接应保持有效")));
     }
+    assert_eq!(cursors.load(7).unwrap(), None);
+    assert!(
+        cursors
+            .received(
+                7,
+                matching_control::CursorPosition {
+                    shard_seq: 1,
+                    event_index: 0
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
     let next = promotion
         .begin(before.epoch, 30, CLIENT_CERT, deadline())
         .unwrap();
@@ -257,6 +284,10 @@ fn role_swap(fault: Option<Fault>) {
                 0,
                 deadline(),
             );
+            if matches!(fault, Some(Fault::MissingSinks)) {
+                assert_eq!(resume.unwrap(), 1);
+                return;
+            }
             if fault.is_some() {
                 assert!(resume.is_err());
                 return;
@@ -295,6 +326,7 @@ fn role_swap(fault: Option<Fault>) {
                 policies: &policies,
                 group_commit: (1, 1000),
                 shadow: shadow_digest,
+                publication: matching_control::PublicationConfig::new(source.join("events")),
                 max_frame: 32 * 1024 * 1024,
                 timeout: Duration::from_secs(8),
             },
@@ -309,6 +341,24 @@ fn role_swap(fault: Option<Fault>) {
             return;
         }
         let mut promoted = result.unwrap();
+        for event in &shadow_replay.executions[0].events {
+            let mut canonical =
+                matching_domain::snapshot_wire::SnapshotEncoder::new(trusted.max_bytes);
+            matching_domain::encode_event_for_hash(&mut canonical, event).unwrap();
+            let position = matching_control::CursorPosition {
+                shard_seq: event.shard_seq,
+                event_index: event.event_index,
+            };
+            assert_eq!(
+                cursors.received(7, position).unwrap(),
+                Some(canonical.finish())
+            );
+        }
+        let restored = cursors
+            .load(7)
+            .unwrap()
+            .expect("晋升开放前应已续发并持久确认影子前缀");
+        assert_eq!(restored.position.shard_seq, 1);
         assert_eq!(promotion.role(deadline()).unwrap(), PromotionRole::Primary);
         assert!(!promoted.handle().observation().route_ready);
         let mut authority =
@@ -337,6 +387,11 @@ fn role_swap(fault: Option<Fault>) {
         let committed = log.read(2).unwrap().unwrap();
         assert_eq!((committed.epoch, committed.command_id), (next.epoch, 3));
         assert_eq!(log.read(1).unwrap().unwrap(), record(1));
+        let end = deadline();
+        while cursors.load(7).unwrap().unwrap().position.shard_seq < 2 {
+            assert!(Instant::now() < end, "新主提交的事件未续发");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         promoted.shutdown(Duration::from_secs(8)).unwrap();
         assert_eq!(promotion.role(deadline()).unwrap(), PromotionRole::Blocked);
         drop(monitor);

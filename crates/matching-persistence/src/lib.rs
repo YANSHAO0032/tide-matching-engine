@@ -38,7 +38,12 @@ pub use wal_gc::{WalGcPolicy, run_wal_gc};
 ///
 /// 按字节输入顺序计算，初始值与最终异或值均为全一。
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
+    extend_crc32c(0, bytes)
+}
+
+/// 从前缀的 CRC32C 继续累积下一段；空前缀的校验值为零。
+pub fn extend_crc32c(previous: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !previous;
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
