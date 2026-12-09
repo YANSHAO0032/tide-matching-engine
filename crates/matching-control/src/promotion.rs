@@ -7,6 +7,7 @@ use matching_runtime::{ReplayCheckpoint, Shard, ShardHandle, SnapshotRestoreConf
 use std::{
     io,
     path::Path,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -164,6 +165,8 @@ impl ManualPromotion {
     }
     /// 严格核对替换备机、持久历史摘要和原备机末端双摘要；成功后启动路由仍暂停的分片。
     /// 从已验证前缀重建事件日志，并从持久游标补发后才交还分片。路由开放由外围协调。
+    /// 入口先检查影子水位及可信配置的纪元。重放过程中若末端与影子检查点不符，返回的
+    /// `InvalidData` 携带集群、分片、新纪元、持久水位及分歧类别。
     pub fn complete(
         &mut self,
         config: PromotionConfig<'_>,
@@ -188,6 +191,7 @@ impl ManualPromotion {
             ));
         }
         let certificate = writer.promotion_certificate()?.to_vec();
+        let mismatch = Arc::new(OnceLock::new());
         let mut recovery = AuthenticatedRecovery::from_authority(
             writer,
             stream,
@@ -195,7 +199,7 @@ impl ManualPromotion {
             config.max_frame,
             config.timeout,
         )?
-        .with_promoted_prefix(previous, config.shadow)
+        .with_promoted_prefix(previous, config.shadow, Arc::clone(&mismatch))
         .with_publication(config.publication)?;
         if let Some(connect) = self.reconnect.take() {
             recovery = recovery.with_reconnect(connect);
@@ -209,7 +213,16 @@ impl ManualPromotion {
             config.group_commit,
             recovery,
         )
-        .map_err(|error| io::Error::other(format!("晋升恢复失败：{error:?}")))?;
+        .map_err(|error| match mismatch.get() {
+            Some(reason) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "集群 {} 分片 {} 晋升纪元 {} 在持久水位 {through} 核验失败：{reason}",
+                    identity.cluster_id, identity.shard_id, identity.epoch
+                ),
+            ),
+            None => io::Error::other(format!("晋升恢复失败：{error:?}")),
+        })?;
         self.stage = Stage::Primary(identity, certificate, shard.handle());
         Ok(shard)
     }

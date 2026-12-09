@@ -23,7 +23,8 @@ pub(super) fn observe(
     blocked
 }
 
-/// 先发布本地已同步但尚未提交的记录数，再关闭变更准入；每次转入阻塞时记录一条告警。
+/// 上报本地持久水位超过主节点已确认水位的条数，再关闭变更准入。备机已刷盘但 ACK 丢失的记录也计入差值。
+/// 仅在准入首次转为阻塞时记录告警，空闲连接断开时差值可以为零。
 pub(super) fn block(
     gate: &LocalDurableCommit,
     metrics: &ExecutionMetrics,

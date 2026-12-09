@@ -1,11 +1,16 @@
-//! 在同一主节点纪元内验证部分提交、断连时的变更拒绝，以及备机重开后的原命令补传。
+//! 在同一主节点纪元内验证部分提交、断连时的变更拒绝，以及备机进程重启后对同一 WAL 尾部的补传。
 use super::*;
 use matching_domain::{CancelOrder, EngineEvent, OrderId, Side, UserId};
 use matching_runtime::{Health, HealthDependency};
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "standby_process.rs"]
+mod standby_process;
+
+const CLUSTER: ClusterId = ClusterId(137);
+const SHARD_ID: ShardId = ShardId(138);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
@@ -35,6 +40,10 @@ fn enqueue<T>(mut submit: impl FnMut() -> Result<T, ShardError>) -> T {
 #[test]
 #[ignore = "需要独立本地 etcd 测试集群"]
 fn authenticated_partial_commit_blocks_ingress_and_catches_up_in_same_epoch() {
+    if let Some(root) = std::env::var_os(standby_process::PROCESS_ROOT) {
+        standby_process::serve(std::path::Path::new(&root));
+        return;
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -57,44 +66,14 @@ fn authenticated_partial_commit_blocks_ingress_and_catches_up_in_same_epoch() {
         .map(str::to_owned)
         .collect();
     let client = EtcdClient::new(endpoints, Duration::from_secs(3), true).unwrap();
-    let (cluster, shard_id, market) = (ClusterId(137), ShardId(138), MarketId(139));
+    let (cluster, shard_id, market) = (CLUSTER, SHARD_ID, MarketId(139));
     let prefix = format!("/tide-test/live-replica/{}-{stamp}", std::process::id());
     let log = FencedLog::new(client.clone(), &prefix, cluster, shard_id).unwrap();
     let writer = log.acquire_bound(30, CLIENT_CERT).unwrap();
     let identity = writer.replica_identity();
-    let (client_config, server_config) = replica_tls_configs();
-    let local = RegisteredAppender::new(
-        SegmentWriter::new(root.join("standby-wal"), 4096).unwrap(),
-        ManifestManager::<FileManifestStorage>::open(root.join("standby-manifest")).unwrap(),
-    )
-    .unwrap();
-    let config = DurabilityConfig {
-        profile: Profile::Development,
-        mode: DurabilityMode::FsyncEach,
-        replication: ReplicationMode::LocalDurable,
-        crash_recovery_required: true,
-        ha_enabled: false,
-        allow_data_loss_on_failover: false,
-    };
-    let batcher = DurableBatcher::new_with_config(local, config, identity.epoch).unwrap();
-    // 传输帧允许两条命令，备机每次仅将一条记录写入持久前缀。
-    let replica = StandbyReplica::new(batcher, cluster.0, shard_id.0, identity.epoch, 1).unwrap();
-    let epochs =
-        ReplicaEpochStore::create(root.join("epoch"), cluster.0, shard_id.0, identity.epoch, 0)
-            .unwrap();
-    let mut standby = FencedStandbyReplica::new(replica, epochs).unwrap();
-    matching_control::activate_replica_writer(&log, &mut standby, identity, deadline()).unwrap();
-    standby
-        .confirm_reconciled(0, |_, _, _| {
-            log.verify_bound_replica_writer(identity, CLIENT_CERT, deadline())
-        })
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
+    let (client_config, _) = replica_tls_configs();
+    let mut standby = standby_process::Peer::start(&root, &prefix, identity, false);
     let reconnect_allowed = Arc::new(AtomicBool::new(false));
-    let finished = AtomicBool::new(false);
-    let (lost_ack, lost_ack_received) = std::sync::mpsc::sync_channel(1);
     let routes = RouteTable::new([MarketRoute {
         market_id: market,
         shard_id,
@@ -127,118 +106,14 @@ fn authenticated_partial_commit_blocks_ingress_and_catches_up_in_same_epoch() {
     authority.acquire_lease(30).unwrap();
 
     std::thread::scope(|scope| {
-        let server = scope.spawn(|| {
-            for connection in 0..4 {
-                let until = deadline();
-                let socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until =>
-                        {
-                            std::thread::sleep(Duration::from_millis(5))
-                        }
-                        Err(e) => panic!("等待复制重连失败：{e}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
-                let reply_socket = socket.try_clone().unwrap();
-                let mut tls = TlsReplicaStream::accept(
-                    socket,
-                    server_config.clone(),
-                    CLIENT_CERT,
-                    deadline(),
-                )
-                .unwrap();
-                if connection == 2 {
-                    // 备机落盘后丢失 ACK，并在原写者纪元重开真实 WAL 和纪元文件。
-                    drop(standby);
-                    let manifest = ManifestManager::<FileManifestStorage>::open_recovery(
-                        root.join("standby-manifest"),
-                    )
-                    .unwrap();
-                    let local = RegisteredAppender::recover_local(
-                        root.join("standby-wal"),
-                        4096,
-                        manifest,
-                        0,
-                        cluster.0,
-                        shard_id.0,
-                    )
-                    .unwrap();
-                    let batcher =
-                        DurableBatcher::resume_local(local, config, identity.epoch).unwrap();
-                    let replica =
-                        StandbyReplica::new(batcher, cluster.0, shard_id.0, identity.epoch, 1)
-                            .unwrap();
-                    let epochs =
-                        ReplicaEpochStore::open(root.join("epoch"), cluster.0, shard_id.0).unwrap();
-                    standby = FencedStandbyReplica::new(replica, epochs).unwrap();
-                    assert_eq!(
-                        matching_control::restore_authenticated_replica_session(
-                            &tls,
-                            &log,
-                            &mut standby,
-                            identity,
-                            deadline()
-                        )
-                        .unwrap(),
-                        2
-                    );
-                }
-                let mut lose_reply = false;
-                loop {
-                    let result = matching_control::serve_authenticated_replica_request(
-                        &mut tls,
-                        &log,
-                        &mut standby,
-                        identity,
-                        2,
-                        MAX_FRAME,
-                        TIMEOUT,
-                    );
-                    if connection == 3 {
-                        if finished.load(Ordering::Acquire) {
-                            break;
-                        }
-                        assert!(result.unwrap().is_none());
-                        continue;
-                    }
-                    if lose_reply {
-                        assert!(result.is_err());
-                        assert_eq!(
-                            standby
-                                .active_prefix(cluster.0, shard_id.0, identity.epoch)
-                                .unwrap(),
-                            2
-                        );
-                        lost_ack.send(()).unwrap();
-                        break;
-                    }
-                    if connection == 1 {
-                        assert!(result.unwrap().is_none());
-                        // 心跳成功之后等到数据帧已经到达，再单向切断确认；接收和落盘仍会完成。
-                        reconnect_allowed.store(false, Ordering::Release);
-                        reply_socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-                        assert_eq!(reply_socket.peek(&mut [0; 1]).unwrap(), 1);
-                        reply_socket.shutdown(std::net::Shutdown::Write).unwrap();
-                        lose_reply = true;
-                        continue;
-                    }
-                    if let Some(ack) = result.unwrap() {
-                        if connection == 0 {
-                            assert_eq!((ack.first_seq, ack.through_seq), (1, 1));
-                            break;
-                        }
-                        assert!((2..=3).contains(&ack.through_seq));
-                        if ack.through_seq == 3 {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let addresses = root.clone();
         let connect = move |until: Instant| {
+            let ready = if addresses.join("restarted").exists() {
+                "restarted"
+            } else {
+                "initial"
+            };
+            let address = standby_process::address(&addresses, ready);
             let socket = TcpStream::connect_timeout(
                 &address,
                 until.saturating_duration_since(Instant::now()),
@@ -375,12 +250,27 @@ fn authenticated_partial_commit_blocks_ingress_and_catches_up_in_same_epoch() {
         ));
 
         reconnect_allowed.store(true, Ordering::Release);
-        lost_ack_received.recv_timeout(TIMEOUT).unwrap();
+        standby.wait_for(&root.join("suffix-arrived"));
+        // 备机已在连接上探测到数据，正在等待放行，尚未处理尾帧。此时主节点仍只能确认第一条。
+        reconnect_allowed.store(false, Ordering::Release);
+        assert_eq!(log.committed().unwrap(), 1);
+        assert!(handle.replication_blocked());
+        assert!(!health.ready());
+        assert!(matches!(
+            tail.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        std::fs::write(root.join("cut-ack"), []).unwrap();
+        standby.wait_for(&root.join("ack-lost"));
+        standby.kill_and_wait();
+
         assert_eq!(log.committed().unwrap(), 1);
         assert!(matches!(
             tail.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
+        // 新进程只从原备机磁盘和共享权威恢复，重新认证后重收未确认的尾帧。
+        let mut restarted = standby_process::Peer::start(&root, &prefix, identity, true);
         reconnect_allowed.store(true, Ordering::Release);
         let placed = tail.recv_timeout(TIMEOUT).unwrap().unwrap();
         assert_eq!(placed.seq, 2);
@@ -449,10 +339,10 @@ fn authenticated_partial_commit_blocks_ingress_and_catches_up_in_same_epoch() {
                 .unwrap(),
             (98, 3)
         );
-        finished.store(true, Ordering::Release);
+        std::fs::write(root.join("finish"), []).unwrap();
         shard.shutdown(TIMEOUT).unwrap();
         drop(monitor);
-        server.join().unwrap();
+        restarted.wait_for_exit();
     });
     let mut recovered = Vec::new();
     for node in ["primary", "standby"] {

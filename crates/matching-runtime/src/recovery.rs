@@ -2,12 +2,12 @@
 use matching_domain::{CommandEnvelope, decode_wal_command};
 use std::{io, path::Path};
 
-/// 外围已验证的创世重放中间检查点。
+/// 用于核对创世重放的检查点。认证恢复使用权威历史检查点，人工晋升还使用原备机末端的独立影子检查点。
 #[derive(Clone, Copy)]
 pub struct ReplayCheckpoint {
     /// 检查点覆盖的分片序号。
     pub shard_seq: u64,
-    /// 对应的状态摘要。
+    /// 该序号处的状态摘要。晋升用的影子摘要按原备机接收复制时的旧主纪元计算。
     pub state_digest: [u8; 32],
     /// 创世至检查点的有序事件摘要。
     pub event_hash: [u8; 32],
