@@ -37,3 +37,21 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check sampling and regression boundaries
+        run: python3 scripts/test_benchmark_baseline.py
+      - name: Measure release workloads
+        run: python3 scripts/run_benchmark_baseline.py --output target/benchmark
+      - name: Save samples and environment
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: benchmark-baseline
+          path: target/benchmark/*.json
+          if-no-files-found: error

@@ -43,7 +43,7 @@ pub struct PromotionConfig<'a> {
     pub group_commit: (usize, u64),
     /// 独立影子重放的末端序号、状态摘要、累计有序事件哈希及状态编码字节上限。末端序号须等于原备机持久水位。
     pub shadow: ReplayCheckpoint,
-    /// 本机事件日志目录、积压命令上限、检查点间隔、发布租期和日志保留期。
+    /// 人工晋升必需的发布配置。接任者恢复本机事件日志、取得新的发布者租约，再向各必需消费者补发至已验证前缀。
     pub publication: crate::PublicationConfig,
     /// 单个复制帧的字节数上限。
     pub max_frame: usize,
