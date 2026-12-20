@@ -55,7 +55,7 @@ pub struct AuthenticatedRecovery {
     timeout: Duration,
     /// 本地创世 WAL 与权威、备机核对后的连续恢复末序号，前缀协调成功时写入。
     baseline: Option<u64>,
-    /// 人工晋升提供的来源纪元、末端影子检查点和分歧记录。启用发布时，补发成功的回调负责清除来源资格。
+    /// 人工晋升提供的来源纪元、末端影子检查点和分歧记录。重放验证后取走此项，由发布恢复回调在补发追平后清除来源资格。
     promoted_prefix: Option<PromotionCheck>,
     /// 重放已通过本次配置要求的检查，且主写权租约已再次核验；随后可协调本地尾部和恢复复制。
     replay_verified: bool,
@@ -294,7 +294,7 @@ impl ReplicatedRecoveryCoordinator for AuthenticatedRecovery {
         self.replay_verified = true;
         Ok(())
     }
-    /// 取出一次性回调。启用发布的人工晋升在必需收件箱追平后清除原备机的来源资格；仅复制模式由恢复写入器完成这一步。
+    /// 取出一次性发布恢复回调。人工晋升在必需收件箱追平后删除原备机的来源记录，普通主节点重启直接复用注册的回调。
     fn take_event_recovery(&mut self) -> io::Result<Option<matching_runtime::EventOutputRecovery>> {
         if !self.replay_verified {
             return Err(io::Error::new(

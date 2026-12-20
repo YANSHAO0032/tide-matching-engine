@@ -1,0 +1,2 @@
+# 允许从 Windows 检出的同一份文件直接运行 Linux 剖析脚本。
+/scripts/profile_baseline.sh text eol=lf

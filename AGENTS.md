@@ -1,5 +1,9 @@
 # Matching Engine Engineering Rules v6
 
+> 2026-12-19 用户授权联合复核 T40、T41 的字段注释、实现说明、流程图、公式与交接。验收通过后提交并推送 `feature-t41-benchmark-baseline`。T40 原交付提交已通过 PR #30 合入 main。
+
+> 2026-12-16 用户授权在原 IDEA 目录按[执行计划](assignment/T41_EXECUTION_PLAN.md)完成 T41 基准、剖析与本地验收。开发分支为 `feature-t41-benchmark-baseline`，提交与推送须另获授权。
+
 > 2026-12-09 用户授权复核 T40 的字段注释、实现文档、流程图、公式和交接，验收通过后提交并推送开发分支 `feature-t40-ha-drills`。验收证据和交付提交见[唯一交接](assignment/SESSION_HANDOFF.md)。
 
 > 2026-12-08 用户授权验收 T39 的字段注释、实现说明、流程图和公式，全部通过后提交并推送开发分支 `feature-t39-publisher-cursor`。交付记录见[唯一交接](assignment/SESSION_HANDOFF.md)。
@@ -28,7 +32,7 @@
 
 ## 角色与授权边界
 
-当前采用直接实现和 Code Review 模式。T40 覆盖 D1–D7、发布者与持久游标、部分组提交和显式 LocalDurable 的损失窗口。T39 的开发分支交付记录见唯一交接。
+当前采用直接实现和 Code Review 模式。T41 建立固定工作负载的性能基线与剖析证据，保持现有生产语义。T40 交付记录见唯一交接。
 
 - 可按当前任务规格新增、修改 Rust 行为、接口、注释和测试；保留用户已有改动。
 - 仍须完成失败原子性、数值约束、独立参考模型与 gate，不以弱化测试或 lint 换取通过。
@@ -50,7 +54,7 @@ T08 覆盖 visible/hidden/total 守恒、仅 visible depth、maker 补量时新 
 1. 本文件及 [CODEX_GUIDANCE_RULES.md](assignment/CODEX_GUIDANCE_RULES.md)。
 2. [SESSION_HANDOFF.md](assignment/SESSION_HANDOFF.md)，它是唯一交接摘要。
 3. [v6 规格](assignment/rust_cex_matching_engine_development_spec_v6.md) 的 §29.3、§54、§55.6、§73 和 §77。订单语义、数值、保护及确定性回归仍遵循 §6.5、§8–§17、§26、§45–§46、§55.2–§55.4、§58、§63–§64 和 Appendix E。保留 §54 不变量 1–13、16–18、26、28–30、49–52、54–56 的适用验证。迁移的预留状态、账户资金边界及 §54.53 按 §18、§27 和已接入的资金路径核对。
-4. 当前读取 [T40 任务书](assignment/tasks/T40_P13_ha_drills.md)、[演练执行计划](assignment/T40_EXECUTION_PLAN.md)、v6 §37、§55.9、§74、§85 场景 23–29、35、42 及[故障演练说明](docs/ha_drills.md)。发布恢复参见 [T39 任务书](assignment/tasks/T39_P13_publisher_cursor.md)、[发布执行计划](assignment/T39_EXECUTION_PLAN.md)和[事件发布说明](docs/event_publication.md)。写权及晋升前提见[控制存储说明](docs/control_store.md)。
+4. 当前读取 [T41 任务书](assignment/tasks/T41_P14_benchmark_baseline.md)、[基准执行计划](assignment/T41_EXECUTION_PLAN.md)、v6 §53、§56、§75 及[性能基线说明](docs/benchmark.md)。前置 T40 的接管与发布边界见[演练说明](docs/ha_drills.md)及唯一交接。
 5. 当前相关源码、配置、测试、git status 和 git diff；新增未跟踪文件也必须读取。
 
 任务索引在 [assignment/README.md](assignment/README.md)，不是 `assignment/tasks/README.md`。当前 assignment 被 Git 忽略；不能假定它已提交或在新 clone 中存在。资料缺失时明确记录，不凭记忆重建仓库完成状态，不另建第二份权威 handoff。
